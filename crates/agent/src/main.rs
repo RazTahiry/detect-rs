@@ -133,6 +133,7 @@ async fn main() -> Result<()> {
     let (broadcast_tx, _) = broadcast::channel::<String>(1024);
 
     let mut proc_collector = ProcessCollector::new(args.cpu_threshold);
+    let mut network_suppressor = Suppressor::new(Duration::from_secs(300));
 
     // --- Web proxy task ---
     if let Some(listen) = args.web_listen.clone() {
@@ -196,7 +197,7 @@ async fn main() -> Result<()> {
             Err(e) => warn!("process analysis error: {}", e),
         }
 
-        match network_scan(&threat_intel) {
+        match network_scan(&threat_intel, &mut network_suppressor) {
             Ok(events) => handle_events(&events, &rules, &store, &correlator, &ml, &broadcast_tx).await,
             Err(e) => warn!("network scan error: {}", e),
         }
@@ -516,13 +517,16 @@ function clearFilters(){
   document.getElementById('f-rule').value='';
   loadAlerts();
 }
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const SEVERITIES = ['Critical','High','Medium','Low','Info'];
 function prependAlert(a){
   const div = document.createElement('div');
-  div.className = 'alert severity-' + a.severity;
-  div.innerHTML = '<div class="title">[' + a.severity + '] ' + a.rule_id + '</div>' +
-    '<div>' + (a.summary||'') + '</div>' +
-    '<div class="meta">' + a.created_at + ' · score ' + (a.score||0).toFixed(2) + ' · ' + a.host + ' · ' + a.source + '</div>' +
-    '<div class="details">' + JSON.stringify(a.details||{}, null, 2) + '</div>';
+  const sev = SEVERITIES.includes(a.severity) ? a.severity : 'Info';
+  div.className = 'alert severity-' + sev;
+  div.innerHTML = '<div class="title">[' + sev + '] ' + esc(a.rule_id) + '</div>' +
+    '<div>' + esc(a.summary) + '</div>' +
+    '<div class="meta">' + esc(a.created_at) + ' · score ' + Number(a.score||0).toFixed(2) + ' · ' + esc(a.host) + ' · ' + esc(a.source) + '</div>' +
+    '<div class="details">' + esc(JSON.stringify(a.details||{}, null, 2)) + '</div>';
   div.onclick = () => div.classList.toggle('expanded');
   alertsBox.prepend(div);
   if(alertsBox.children.length > 300){ alertsBox.removeChild(alertsBox.lastChild); }
@@ -565,6 +569,36 @@ setInterval(loadStats, 5000);
 
 // ---------- Network collector ----------
 
+/// Time-based suppression cache: avoids re-emitting the same event key
+/// (e.g. the same remote endpoint) on every scan.
+struct Suppressor {
+    ttl: Duration,
+    seen: std::collections::HashMap<String, std::time::Instant>,
+}
+
+impl Suppressor {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            seen: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Returns true if `key` was not seen within the TTL, and records it.
+    fn allow(&mut self, key: &str) -> bool {
+        let now = std::time::Instant::now();
+        // Bound memory: drop expired entries once the cache grows.
+        if self.seen.len() > 4096 {
+            self.seen.retain(|_, t| now.duration_since(*t) < self.ttl);
+        }
+        if matches!(self.seen.get(key), Some(t) if now.duration_since(*t) < self.ttl) {
+            return false;
+        }
+        self.seen.insert(key.to_string(), now);
+        true
+    }
+}
+
 const SUSPICIOUS_PORTS: &[u16] = &[4444, 1337, 31337, 8080, 9001, 1080, 4443];
 const LOCAL_PREFIXES: &[&str] = &[
     "127.", "10.", "192.168.", "172.16.", "172.17.", "172.18.", "172.19.", "172.20.",
@@ -602,7 +636,7 @@ fn is_local(ip: &std::net::IpAddr) -> bool {
     LOCAL_PREFIXES.iter().any(|p| s.starts_with(p))
 }
 
-fn network_scan(threat_intel: &ThreatIntel) -> Result<Vec<Event>> {
+fn network_scan(threat_intel: &ThreatIntel, suppressor: &mut Suppressor) -> Result<Vec<Event>> {
     let mut events = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
@@ -632,7 +666,7 @@ fn network_scan(threat_intel: &ThreatIntel) -> Result<Vec<Event>> {
                 continue;
             }
             let key = format!("{}:{}", rip, rport);
-            if !seen.insert(key) {
+            if !seen.insert(key.clone()) || !suppressor.allow(&key) {
                 continue;
             }
             let suspicious = SUSPICIOUS_PORTS.contains(&rport);
@@ -680,4 +714,17 @@ fn network_scan(threat_intel: &ThreatIntel) -> Result<Vec<Event>> {
         }
     }
     Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suppressor_dedups_within_ttl() {
+        let mut s = Suppressor::new(Duration::from_secs(300));
+        assert!(s.allow("1.2.3.4:4444"));
+        assert!(!s.allow("1.2.3.4:4444"), "same key is suppressed within the TTL");
+        assert!(s.allow("1.2.3.4:4445"), "different key is not suppressed");
+    }
 }
