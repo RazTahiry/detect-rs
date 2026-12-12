@@ -1,0 +1,15 @@
+[package]
+name = "detect-detector"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+detect-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+regex.workspace = true
+chrono.workspace = true
+tracing.workspace = true

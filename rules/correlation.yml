@@ -1,0 +1,44 @@
+- id: corr-tmp-exec-and-c2
+  title: Suspicious execution followed by an outbound connection (kill chain)
+  level: critical
+  window_seconds: 300
+  all_of:
+    - process_exec_from_suspicious_path
+    - network_outbound_connection
+  min_events: 2
+
+- id: corr-lolbin-and-c2
+  title: LOLBin followed by an outbound connection
+  level: critical
+  window_seconds: 300
+  all_of:
+    - process_lolbin_pattern
+    - network_outbound_connection
+  min_events: 2
+
+- id: corr-web-sqli-and-rce
+  title: Web SQL injection followed by a new process (potential RCE)
+  level: critical
+  window_seconds: 300
+  all_of:
+    - http_request
+    - process_exec_from_suspicious_path
+  min_events: 2
+
+- id: corr-web-sqli-and-network
+  title: Web SQL injection followed by an outbound connection
+  level: critical
+  window_seconds: 300
+  all_of:
+    - http_request
+    - network_outbound_connection
+  min_events: 2
+
+- id: corr-ti-hit-and-process
+  title: Blocked IP contacted after suspicious execution
+  level: critical
+  window_seconds: 300
+  all_of:
+    - process_exec_from_suspicious_path
+    - network_threat_intel_hit
+  min_events: 2

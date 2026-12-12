@@ -1,0 +1,32 @@
+- id: net-outbound-unknown
+  title: Outbound connection to an external IP
+  level: low
+  source: network
+  detection:
+    selection:
+      kind: network_outbound_connection
+  tags:
+    - attack.command_and_control
+    - attack.t1071
+
+- id: net-suspicious-port
+  title: Connection to a suspicious port
+  level: high
+  source: network
+  detection:
+    selection:
+      kind: network_suspicious_port
+  tags:
+    - attack.command_and_control
+    - attack.t1571
+
+- id: net-threat-intel-hit
+  title: Connection to a blocklisted IP (threat-intel)
+  level: critical
+  source: network
+  detection:
+    selection:
+      kind: network_threat_intel_hit
+  tags:
+    - attack.command_and_control
+    - attack.t1071

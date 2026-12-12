@@ -1,0 +1,31 @@
+[package]
+name = "detect-agent"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "detect-agent"
+path = "src/main.rs"
+
+[dependencies]
+detect-core = { path = "../core" }
+collector-process = { path = "../collector-process" }
+collector-web = { path = "../collector-web" }
+detect-detector = { path = "../detector" }
+detect-storage = { path = "../storage" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+config.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+axum.workspace = true
+reqwest.workspace = true
+futures-util.workspace = true
+http.workspace = true
+bytes.workspace = true

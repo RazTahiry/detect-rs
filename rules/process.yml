@@ -1,0 +1,54 @@
+- id: proc-exec-suspicious-path
+  title: Binary execution from a suspicious path
+  level: high
+  source: process
+  detection:
+    selection:
+      kind: process_exec_from_suspicious_path
+  tags:
+    - attack.execution
+    - attack.t1059
+
+- id: proc-deleted-binary
+  title: Deleted binary still running
+  level: critical
+  source: process
+  detection:
+    selection:
+      kind: process_deleted_binary_running
+  tags:
+    - attack.defense_evasion
+    - attack.t1070
+
+- id: proc-masquerading
+  title: Masqueraded system process
+  level: high
+  source: process
+  detection:
+    selection:
+      kind: process_masquerading
+  tags:
+    - attack.defense_evasion
+    - attack.t1036
+
+- id: proc-lolbin
+  title: Living-off-the-land / reverse shell pattern
+  level: high
+  source: process
+  detection:
+    selection:
+      kind: process_lolbin_pattern
+  tags:
+    - attack.execution
+    - attack.t1059
+
+- id: proc-high-cpu
+  title: High-CPU process (potential miner)
+  level: medium
+  source: process
+  detection:
+    selection:
+      kind: process_high_cpu
+  tags:
+    - attack.impact
+    - attack.t1496

@@ -1,0 +1,124 @@
+- id: web-sqli-union
+  title: SQL injection attempt (UNION)
+  level: critical
+  source: web_request
+  detection:
+    selection:
+      kind: http_request
+      payload.query|contains:
+        - "union select"
+        - "union all select"
+  tags:
+    - attack.initial_access
+    - attack.t1190
+
+- id: web-sqli-classic
+  title: Classic SQL injection attempt
+  level: critical
+  source: web_request
+  detection:
+    selection:
+      kind: http_request
+      payload.query|contains:
+        - "' or 1=1"
+        - "\" or 1=1"
+        - "or 1=1--"
+        - "1=1--"
+        - "'; drop"
+        - "sleep("
+        - "benchmark("
+        - "waitfor delay"
+  tags:
+    - attack.initial_access
+    - attack.t1190
+
+- id: web-sqli-body
+  title: SQL injection in the body
+  level: critical
+  source: web_request
+  detection:
+    selection:
+      kind: http_request
+      payload.body_decoded|contains:
+        - "union select"
+        - "' or 1=1"
+  tags:
+    - attack.initial_access
+    - attack.t1190
+
+- id: web-xss-script
+  title: XSS attempt (<script>)
+  level: high
+  source: web_request
+  detection:
+    selection:
+      kind: http_request
+      payload.query|contains:
+        - "<script"
+        - "onerror="
+        - "onload="
+        - "javascript:"
+        - "eval("
+  tags:
+    - attack.initial_access
+    - attack.t1190
+
+- id: web-xss-body
+  title: XSS in the body
+  level: high
+  source: web_request
+  detection:
+    selection:
+      kind: http_request
+      payload.body_decoded|contains:
+        - "<script"
+        - "onerror="
+  tags:
+    - attack.initial_access
+    - attack.t1190
+
+- id: web-path-traversal
+  title: Path traversal (../)
+  level: high
+  source: web_request
+  detection:
+    selection:
+      kind: http_request
+      payload.path|contains:
+        - ".."
+        - "%2e%2e"
+        - "%252e"
+  tags:
+    - attack.initial_access
+    - attack.t1190
+
+- id: web-ssrf-metadata
+  title: SSRF to cloud metadata
+  level: critical
+  source: web_request
+  detection:
+    selection:
+      kind: http_request
+      payload.query|contains:
+        - "169.254.169.254"
+        - "localhost"
+        - "127.0.0.1"
+  tags:
+    - attack.initial_access
+    - attack.t1190
+
+- id: web-cmd-injection
+  title: Command injection
+  level: critical
+  source: web_request
+  detection:
+    selection:
+      kind: http_request
+      payload.query|contains:
+        - "; ls"
+        - "| cat"
+        - "$(id)"
+        - "`id`"
+  tags:
+    - attack.initial_access
+    - attack.t1190
