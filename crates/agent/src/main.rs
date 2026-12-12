@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use axum::{
     body::Body,
     extract::State,
-    http::{Request, StatusCode},
+    http::{header, HeaderMap, Request, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
     Json, Router,
@@ -51,6 +51,12 @@ struct Args {
     /// Listen address for the REST API (e.g. 127.0.0.1:9090). Disabled if absent.
     #[arg(long)]
     api_listen: Option<String>,
+
+    /// Bearer token required by the API, dashboard and WebSocket.
+    /// Authentication is disabled when absent. Pass it as
+    /// `Authorization: Bearer <token>` or `?token=<token>`.
+    #[arg(long)]
+    api_token: Option<String>,
 
     /// Directory of threat-intel blocklists (*.txt, *.list).
     #[arg(long)]
@@ -133,6 +139,7 @@ async fn main() -> Result<()> {
     let (broadcast_tx, _) = broadcast::channel::<String>(1024);
 
     let mut proc_collector = ProcessCollector::new(args.cpu_threshold);
+    let mut network_suppressor = Suppressor::new(Duration::from_secs(300));
 
     // --- Web proxy task ---
     if let Some(listen) = args.web_listen.clone() {
@@ -143,15 +150,21 @@ async fn main() -> Result<()> {
             ml: ml.clone(),
             broadcast: broadcast_tx.clone(),
             backend: args.web_backend.clone(),
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(30))
+                .build()
+                .context("building web proxy HTTP client")?,
         };
         let app = Router::new()
             .fallback(proxy_handler)
             .with_state(state);
         let addr: SocketAddr = listen.parse().context("invalid web-listen address")?;
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("binding web proxy to {}", addr))?;
         info!("web proxy listening on {}", addr);
         tokio::spawn(async move {
-            let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
             if let Err(e) = axum::serve(listener, app).await {
                 warn!("web proxy error: {}", e);
             }
@@ -172,10 +185,16 @@ async fn main() -> Result<()> {
             .route("/stats", get(api_stats))
             .route("/ws", get(ws_handler))
             .with_state(state);
+        let app = match args.api_token.clone() {
+            Some(token) => app.layer(axum::middleware::from_fn_with_state(token, require_token)),
+            None => app,
+        };
         let addr: SocketAddr = listen.parse().context("invalid api-listen address")?;
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("binding REST API to {}", addr))?;
         info!("REST API listening on {}", addr);
         tokio::spawn(async move {
-            let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
             if let Err(e) = axum::serve(listener, app).await {
                 warn!("API error: {}", e);
             }
@@ -190,13 +209,20 @@ async fn main() -> Result<()> {
         }
         iter += 1;
 
-        let infos = proc_collector.snapshot();
-        match proc_collector.analyze(&infos) {
+        // Collection and /proc parsing are blocking; keep them off the async workers.
+        let process_events = tokio::task::block_in_place(|| {
+            let infos = proc_collector.snapshot();
+            proc_collector.analyze(&infos)
+        });
+        match process_events {
             Ok(events) => handle_events(&events, &rules, &store, &correlator, &ml, &broadcast_tx).await,
             Err(e) => warn!("process analysis error: {}", e),
         }
 
-        match network_scan(&threat_intel) {
+        let network_events = tokio::task::block_in_place(|| {
+            network_scan(&threat_intel, &mut network_suppressor)
+        });
+        match network_events {
             Ok(events) => handle_events(&events, &rules, &store, &correlator, &ml, &broadcast_tx).await,
             Err(e) => warn!("network scan error: {}", e),
         }
@@ -226,7 +252,8 @@ async fn handle_events(
             }
         }
         let alerts = evaluate(rules, ev);
-        for a in alerts {
+        for mut a in alerts {
+            a.cap_details();
             println!(
                 "[ALERT][{:?}] {} — {} (score {:.2})",
                 a.severity, a.rule_id, a.summary, a.score
@@ -245,7 +272,8 @@ async fn handle_events(
         {
             let mut c = correlator.lock().await;
             let corr_alerts = c.ingest(ev);
-            for a in corr_alerts {
+            for mut a in corr_alerts {
+                a.cap_details();
                 println!(
                     "[CORRELATION][{:?}] {} — {} (score {:.2})",
                     a.severity, a.rule_id, a.summary, a.score
@@ -264,7 +292,8 @@ async fn handle_events(
         // ML
         {
             let mut m = ml.lock().await;
-            if let Some(a) = m.check_event(ev) {
+            if let Some(mut a) = m.check_event(ev) {
+                a.cap_details();
                 println!(
                     "[ML][{:?}] {} — {} (score {:.2})",
                     a.severity, a.rule_id, a.summary, a.score
@@ -284,6 +313,47 @@ async fn handle_events(
 }
 
 // ---------- Web proxy ----------
+
+/// Extracts the additional hop-by-hop header names listed in `Connection`.
+fn connection_tokens(headers: &HeaderMap) -> Vec<String> {
+    headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// RFC 7230 hop-by-hop headers, plus any named by `Connection`.
+fn is_hop_by_hop(name: &str, connection: &[String]) -> bool {
+    const HOP_BY_HOP: &[&str] = &[
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ];
+    let lower = name.to_ascii_lowercase();
+    HOP_BY_HOP.contains(&lower.as_str()) || connection.iter().any(|t| t == &lower)
+}
+
+/// Request headers safe to forward: no hop-by-hop headers, no `Host`
+/// (reqwest derives it from the URL) and no `Content-Length` (derived from the body).
+fn forward_request_header(name: &str, connection: &[String]) -> bool {
+    !is_hop_by_hop(name, connection)
+        && !name.eq_ignore_ascii_case("host")
+        && !name.eq_ignore_ascii_case("content-length")
+}
+
+/// Response headers safe to forward; the body length is recomputed by hyper.
+fn forward_response_header(name: &str, connection: &[String]) -> bool {
+    !is_hop_by_hop(name, connection) && !name.eq_ignore_ascii_case("content-length")
+}
 
 async fn proxy_handler(State(state): State<WebState>, req: Request<Body>) -> Response {
     let method = req.method().clone();
@@ -316,8 +386,11 @@ async fn proxy_handler(State(state): State<WebState>, req: Request<Body>) -> Res
         path_and_query
     );
     let mut rb = state.client.request(method.clone(), &url);
+    let req_connection = connection_tokens(&headers);
     for (k, v) in headers.iter() {
-        rb = rb.header(k, v);
+        if forward_request_header(k.as_str(), &req_connection) {
+            rb = rb.header(k, v);
+        }
     }
     rb = rb.body(body_bytes.to_vec());
 
@@ -327,8 +400,11 @@ async fn proxy_handler(State(state): State<WebState>, req: Request<Body>) -> Res
             let resp_headers = resp.headers().clone();
             let bytes = resp.bytes().await.unwrap_or_default();
             let mut response = Response::builder().status(status);
+            let resp_connection = connection_tokens(&resp_headers);
             for (k, v) in resp_headers.iter() {
-                response = response.header(k, v);
+                if forward_response_header(k.as_str(), &resp_connection) {
+                    response = response.header(k, v);
+                }
             }
             response.body(Body::from(bytes)).unwrap_or_else(|_| {
                 (StatusCode::INTERNAL_SERVER_ERROR, "body error").into_response()
@@ -392,16 +468,84 @@ async fn api_stats(State(state): State<ApiState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({"alerts": na, "events": ne}))
 }
 
+// ---------- API authentication ----------
+
+/// Compares two strings without short-circuiting on the first differing byte.
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Reads a token from `Authorization: Bearer <token>` or `?token=<token>`.
+fn request_token(req: &Request<Body>) -> Option<String> {
+    if let Some(token) = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    {
+        return Some(token.to_string());
+    }
+    req.uri().query().and_then(|query| {
+        query.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == "token").then(|| collector_web::url_decode(value, true))
+        })
+    })
+}
+
+/// Middleware enforcing `--api-token` on every route except `/health`.
+async fn require_token(
+    State(expected): State<String>,
+    req: Request<Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let authorized = req.uri().path() == "/health"
+        || request_token(&req).is_some_and(|token| constant_time_eq(&token, &expected));
+    if authorized {
+        next.run(req).await
+    } else {
+        (StatusCode::UNAUTHORIZED, "unauthorized").into_response()
+    }
+}
+
 // ---------- WebSocket + Dashboard ----------
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::Html;
 
+/// Allows WebSocket upgrades only from the dashboard's own origin.
+/// Non-browser clients that send no `Origin` header are allowed.
+fn origin_allowed(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    origin
+        .split_once("://")
+        .map(|(_, authority)| authority.eq_ignore_ascii_case(host))
+        .unwrap_or(false)
+}
+
 async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<ApiState>,
-) -> impl IntoResponse {
+    headers: HeaderMap,
+) -> Response {
+    if !origin_allowed(&headers) {
+        return (StatusCode::FORBIDDEN, "forbidden origin").into_response();
+    }
     ws.on_upgrade(move |socket| ws_loop(socket, state.broadcast))
+        .into_response()
 }
 
 async fn ws_loop(mut socket: WebSocket, broadcast: broadcast::Sender<String>) {
@@ -473,6 +617,13 @@ h1{color:var(--accent);margin:0 0 12px 0;font-size:1.4rem}
 <script>
 const alertsBox = document.getElementById('alerts');
 let timelineChart, sevChart;
+const TOKEN = new URLSearchParams(location.search).get('token') || sessionStorage.getItem('detect_token') || '';
+if(TOKEN){ sessionStorage.setItem('detect_token', TOKEN); }
+function api(path){
+  const u = new URL(path, location.origin);
+  if(TOKEN){ u.searchParams.set('token', TOKEN); }
+  return u.toString();
+}
 const sevColors = {Critical:'#f85149',High:'#db6d28',Medium:'#d29922',Low:'#8b949e',Info:'#58a6ff'};
 function initCharts(){
   timelineChart = new Chart(document.getElementById('chartTimeline'), {
@@ -487,7 +638,7 @@ function initCharts(){
   });
 }
 async function loadStats(){
-  const r = await fetch('/stats'); const d = await r.json();
+  const r = await fetch(api('/stats')); const d = await r.json();
   document.getElementById('stat-alerts').textContent = d.alerts;
   document.getElementById('stat-events').textContent = d.events;
 }
@@ -500,7 +651,7 @@ async function loadAlerts(){
   if(src) params.set('source', src);
   if(rule) params.set('rule', rule);
   params.set('limit','200');
-  const r = await fetch('/alerts?' + params.toString());
+  const r = await fetch(api('/alerts?' + params.toString()));
   const data = await r.json();
   alertsBox.innerHTML='';
   const crit = data.filter(a=>a.severity==='Critical').length;
@@ -516,13 +667,16 @@ function clearFilters(){
   document.getElementById('f-rule').value='';
   loadAlerts();
 }
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const SEVERITIES = ['Critical','High','Medium','Low','Info'];
 function prependAlert(a){
   const div = document.createElement('div');
-  div.className = 'alert severity-' + a.severity;
-  div.innerHTML = '<div class="title">[' + a.severity + '] ' + a.rule_id + '</div>' +
-    '<div>' + (a.summary||'') + '</div>' +
-    '<div class="meta">' + a.created_at + ' · score ' + (a.score||0).toFixed(2) + ' · ' + a.host + ' · ' + a.source + '</div>' +
-    '<div class="details">' + JSON.stringify(a.details||{}, null, 2) + '</div>';
+  const sev = SEVERITIES.includes(a.severity) ? a.severity : 'Info';
+  div.className = 'alert severity-' + sev;
+  div.innerHTML = '<div class="title">[' + sev + '] ' + esc(a.rule_id) + '</div>' +
+    '<div>' + esc(a.summary) + '</div>' +
+    '<div class="meta">' + esc(a.created_at) + ' · score ' + Number(a.score||0).toFixed(2) + ' · ' + esc(a.host) + ' · ' + esc(a.source) + '</div>' +
+    '<div class="details">' + esc(JSON.stringify(a.details||{}, null, 2)) + '</div>';
   div.onclick = () => div.classList.toggle('expanded');
   alertsBox.prepend(div);
   if(alertsBox.children.length > 300){ alertsBox.removeChild(alertsBox.lastChild); }
@@ -544,7 +698,7 @@ function updateCharts(list){
   timelineChart.data.datasets[0].data = keys.map(k=>buckets[k]);
   timelineChart.update();
 }
-const ws = new WebSocket('ws://' + location.host + '/ws');
+const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws' + (TOKEN ? '?token=' + encodeURIComponent(TOKEN) : ''));
 const status = document.getElementById('status');
 ws.onopen = () => { status.textContent = '● Connected (real time)'; status.style.color='#3fb950'; };
 ws.onmessage = (e) => {
@@ -564,6 +718,36 @@ setInterval(loadStats, 5000);
 </html>"#;
 
 // ---------- Network collector ----------
+
+/// Time-based suppression cache: avoids re-emitting the same event key
+/// (e.g. the same remote endpoint) on every scan.
+struct Suppressor {
+    ttl: Duration,
+    seen: std::collections::HashMap<String, std::time::Instant>,
+}
+
+impl Suppressor {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            seen: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Returns true if `key` was not seen within the TTL, and records it.
+    fn allow(&mut self, key: &str) -> bool {
+        let now = std::time::Instant::now();
+        // Bound memory: drop expired entries once the cache grows.
+        if self.seen.len() > 4096 {
+            self.seen.retain(|_, t| now.duration_since(*t) < self.ttl);
+        }
+        if matches!(self.seen.get(key), Some(t) if now.duration_since(*t) < self.ttl) {
+            return false;
+        }
+        self.seen.insert(key.to_string(), now);
+        true
+    }
+}
 
 const SUSPICIOUS_PORTS: &[u16] = &[4444, 1337, 31337, 8080, 9001, 1080, 4443];
 const LOCAL_PREFIXES: &[&str] = &[
@@ -602,7 +786,7 @@ fn is_local(ip: &std::net::IpAddr) -> bool {
     LOCAL_PREFIXES.iter().any(|p| s.starts_with(p))
 }
 
-fn network_scan(threat_intel: &ThreatIntel) -> Result<Vec<Event>> {
+fn network_scan(threat_intel: &ThreatIntel, suppressor: &mut Suppressor) -> Result<Vec<Event>> {
     let mut events = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
@@ -632,7 +816,7 @@ fn network_scan(threat_intel: &ThreatIntel) -> Result<Vec<Event>> {
                 continue;
             }
             let key = format!("{}:{}", rip, rport);
-            if !seen.insert(key) {
+            if !seen.insert(key.clone()) || !suppressor.allow(&key) {
                 continue;
             }
             let suspicious = SUSPICIOUS_PORTS.contains(&rport);
@@ -680,4 +864,74 @@ fn network_scan(threat_intel: &ThreatIntel) -> Result<Vec<Event>> {
         }
     }
     Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suppressor_dedups_within_ttl() {
+        let mut s = Suppressor::new(Duration::from_secs(300));
+        assert!(s.allow("1.2.3.4:4444"));
+        assert!(!s.allow("1.2.3.4:4444"), "same key is suppressed within the TTL");
+        assert!(s.allow("1.2.3.4:4445"), "different key is not suppressed");
+    }
+
+    #[test]
+    fn ws_origin_must_match_host() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "127.0.0.1:9090".parse().unwrap());
+        headers.insert(header::ORIGIN, "http://127.0.0.1:9090".parse().unwrap());
+        assert!(origin_allowed(&headers));
+
+        headers.insert(header::ORIGIN, "http://evil.example".parse().unwrap());
+        assert!(!origin_allowed(&headers), "foreign origin must be rejected");
+
+        headers.remove(header::ORIGIN);
+        assert!(origin_allowed(&headers), "non-browser clients send no Origin");
+    }
+
+    #[test]
+    fn token_is_read_from_header_or_query() {
+        let token = "s3cret";
+        let from_header = Request::builder()
+            .uri("/alerts")
+            .header(header::AUTHORIZATION, "Bearer s3cret")
+            .body(Body::empty())
+            .unwrap();
+        assert!(request_token(&from_header).is_some_and(|t| constant_time_eq(&t, token)));
+
+        let from_query = Request::builder()
+            .uri("/ws?foo=1&token=s3cret")
+            .body(Body::empty())
+            .unwrap();
+        assert!(request_token(&from_query).is_some_and(|t| constant_time_eq(&t, token)));
+
+        let wrong = Request::builder()
+            .uri("/alerts?token=nope")
+            .body(Body::empty())
+            .unwrap();
+        assert!(!request_token(&wrong).is_some_and(|t| constant_time_eq(&t, token)));
+
+        let missing = Request::builder().uri("/alerts").body(Body::empty()).unwrap();
+        assert_eq!(request_token(&missing), None);
+    }
+
+    #[test]
+    fn hop_by_hop_headers_are_not_forwarded() {
+        let connection = vec!["x-custom-hop".to_string()];
+
+        assert!(!forward_request_header("Connection", &connection));
+        assert!(!forward_request_header("Transfer-Encoding", &connection));
+        assert!(!forward_request_header("x-custom-hop", &connection));
+        assert!(!forward_request_header("Host", &connection));
+        assert!(!forward_request_header("Content-Length", &connection));
+        assert!(forward_request_header("Content-Type", &connection));
+        assert!(forward_request_header("Authorization", &connection));
+
+        assert!(!forward_response_header("Transfer-Encoding", &connection));
+        assert!(!forward_response_header("Content-Length", &connection));
+        assert!(forward_response_header("Content-Type", &connection));
+    }
 }

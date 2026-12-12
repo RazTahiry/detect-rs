@@ -9,27 +9,29 @@ use std::collections::BTreeMap;
 const MAX_BODY_BYTES: usize = 4096;
 
 /// Simple percent-decoding (%XX, + as space in queries).
+/// Decodes into bytes first, then interprets them as UTF-8, so multi-byte
+/// sequences (e.g. `%C3%A9` -> `é`) are handled correctly.
 pub fn url_decode(input: &str, plus_as_space: bool) -> String {
-    let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'%' && i + 2 < bytes.len() {
             if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4 | lo) as char);
+                out.push(hi << 4 | lo);
                 i += 3;
                 continue;
             }
         }
         if plus_as_space && b == b'+' {
-            out.push(' ');
+            out.push(b' ');
         } else {
-            out.push(b as char);
+            out.push(b);
         }
         i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -57,15 +59,17 @@ pub fn inspect_request(
     let body_str = String::from_utf8_lossy(&body[..body.len().min(MAX_BODY_BYTES)]).to_string();
     let body_decoded = url_decode(&body_str, false);
 
-    // Selected headers (user-agent, referer, content-type, x-forwarded-for)
+    // Selected headers (user-agent, referer, content-type, x-forwarded-for).
+    // Credentials are never persisted: only the presence of the header is kept.
     let mut hdr = Map::new();
     for (k, v) in headers {
         let lk = k.to_lowercase();
-        if lk == "user-agent"
+        if lk == "authorization" {
+            hdr.insert(k.clone(), Value::String("[redacted]".into()));
+        } else if lk == "user-agent"
             || lk == "referer"
             || lk == "content-type"
             || lk == "x-forwarded-for"
-            || lk == "authorization"
         {
             hdr.insert(k.clone(), Value::String(v.clone()));
         }
@@ -150,5 +154,23 @@ mod tests {
     fn url_decode_works() {
         assert_eq!(url_decode("a%20b+c", true), "a b c");
         assert_eq!(url_decode("a%2fb", false), "a/b");
+    }
+
+    #[test]
+    fn url_decode_multibyte_utf8() {
+        // %C3%A9 is the UTF-8 encoding of 'é'; it must not become mojibake.
+        assert_eq!(url_decode("caf%C3%A9", false), "café");
+        assert_eq!(url_decode("%3Cscript%3E", false), "<script>");
+        // Invalid UTF-8 is replaced instead of panicking.
+        assert_eq!(url_decode("%FF", false), "\u{FFFD}");
+    }
+
+    #[test]
+    fn authorization_header_is_redacted() {
+        let mut h = BTreeMap::new();
+        h.insert("authorization".into(), "Bearer super-secret".into());
+        let ev = inspect_request("GET", "/", None, &h, b"", None, None);
+        assert_eq!(ev.payload["headers"]["authorization"], "[redacted]");
+        assert!(!ev.payload.to_string().contains("super-secret"));
     }
 }

@@ -27,6 +27,8 @@ const LOLBIN_PATTERNS: &[&str] = &[
 pub struct ProcessCollector {
     system: System,
     seen_pids: HashSet<u32>,
+    /// (pid, event kind) already emitted, so the same alert is not repeated every scan.
+    emitted: HashSet<(u32, String)>,
     cpu_threshold: f32,
 }
 
@@ -38,6 +40,7 @@ impl ProcessCollector {
         Self {
             system,
             seen_pids: HashSet::new(),
+            emitted: HashSet::new(),
             cpu_threshold,
         }
     }
@@ -186,9 +189,20 @@ impl ProcessCollector {
             }
         }
 
+        // Prune state for processes that no longer exist, then suppress repeats
+        // of the same (pid, kind) across scans.
+        self.emitted.retain(|(pid, _)| current_pids.contains(pid));
+        events.retain(|ev| self.is_new_event(ev));
+
         self.seen_pids = current_pids;
         info!("analyzed {} processes, {} events", infos.len(), events.len());
         Ok(events)
+    }
+
+    /// Records the event's (pid, kind) and returns whether it is new.
+    fn is_new_event(&mut self, event: &Event) -> bool {
+        let pid = event.payload.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        self.emitted.insert((pid, event.kind.clone()))
     }
 }
 
@@ -228,5 +242,30 @@ mod tests {
         }];
         let ev = c.analyze(&infos).unwrap();
         assert!(ev.iter().any(|e| e.kind == "process_lolbin_pattern"));
+    }
+
+    #[test]
+    fn suppresses_repeated_events() {
+        let mut c = ProcessCollector::new(90.0);
+        let infos = vec![ProcessInfo {
+            pid: 4242,
+            ppid: 1,
+            name: "evil".into(),
+            exe: Some("/tmp/evil".into()),
+            cmdline: "/tmp/evil".into(),
+            cpu_usage: 1.0,
+            memory_bytes: 1024,
+            user: None,
+        }];
+        let first = c.analyze(&infos).unwrap();
+        assert!(first.iter().any(|e| e.kind == "process_exec_from_suspicious_path"));
+
+        let second = c.analyze(&infos).unwrap();
+        assert!(second.is_empty(), "same process/kind must not be emitted twice");
+
+        // Once the process is gone its state is pruned, so a future PID can alert again.
+        assert!(c.analyze(&[]).unwrap().is_empty());
+        let third = c.analyze(&infos).unwrap();
+        assert!(third.iter().any(|e| e.kind == "process_exec_from_suspicious_path"));
     }
 }

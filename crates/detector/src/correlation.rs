@@ -2,7 +2,7 @@
 
 use detect_core::{Alert, Event, Severity, Source};
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -47,8 +47,8 @@ pub struct Correlator {
     window: Duration,
     /// Last emission per rule (cooldown).
     last_emit: BTreeMap<String, chrono::DateTime<chrono::Utc>>,
-    /// Keys already emitted (rule_id + sorted ids).
-    emitted: HashSet<String>,
+    /// Keys already emitted (rule_id + sorted ids), with emission time for pruning.
+    emitted: BTreeMap<String, chrono::DateTime<chrono::Utc>>,
 }
 
 impl Correlator {
@@ -58,7 +58,7 @@ impl Correlator {
             buffer: Vec::new(),
             window,
             last_emit: BTreeMap::new(),
-            emitted: HashSet::new(),
+            emitted: BTreeMap::new(),
         }
     }
 
@@ -93,6 +93,7 @@ impl Correlator {
         // Prune events outside the window
         let cutoff = now - chrono::Duration::from_std(self.window).unwrap_or(chrono::Duration::seconds(300));
         self.buffer.retain(|e| e.timestamp >= cutoff);
+        self.emitted.retain(|_, at| *at >= cutoff);
 
         let mut alerts = Vec::new();
         for rule in &self.rules {
@@ -134,7 +135,7 @@ impl Correlator {
             let mut ids: Vec<String> = matched.iter().map(|e| e.id.to_string()).collect();
             ids.sort();
             let key = format!("{}:{}", rule.id, ids.join(","));
-            if self.emitted.contains(&key) {
+            if self.emitted.contains_key(&key) {
                 continue;
             }
 
@@ -159,7 +160,7 @@ impl Correlator {
             }
             alert.source = matched.first().map(|e| e.source).unwrap_or(Source::Process);
 
-            self.emitted.insert(key);
+            self.emitted.insert(key, now);
             self.last_emit.insert(rule.id.clone(), now);
             alerts.push(alert);
         }
@@ -217,5 +218,21 @@ mod tests {
         let mut corr = Correlator::new(rules, Duration::from_secs(300));
         let e1 = Event::new(Source::Process, "a", Severity::Low, serde_json::json!({}));
         assert!(corr.ingest(&e1).is_empty());
+    }
+
+    #[test]
+    fn emitted_entries_are_pruned_outside_window() {
+        let mut corr = Correlator::new(vec![], Duration::from_secs(1));
+        corr.emitted.insert(
+            "old".into(),
+            chrono::Utc::now() - chrono::Duration::seconds(10),
+        );
+        corr.ingest(&Event::new(
+            Source::Process,
+            "x",
+            Severity::Low,
+            serde_json::json!({}),
+        ));
+        assert!(corr.emitted.is_empty(), "stale dedup entries must be pruned");
     }
 }

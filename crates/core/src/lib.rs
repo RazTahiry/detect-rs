@@ -96,6 +96,9 @@ pub struct Alert {
 }
 
 impl Alert {
+    /// Maximum serialized size of `details` kept on an alert.
+    pub const MAX_DETAILS_BYTES: usize = 32 * 1024;
+
     pub fn new(rule_id: impl Into<String>, title: impl Into<String>, severity: Severity, source: Source, summary: impl Into<String>) -> Self {
         Self {
             id: Uuid::new_v4(),
@@ -109,6 +112,27 @@ impl Alert {
             created_at: Utc::now(),
             event_ids: Vec::new(),
             details: BTreeMap::new(),
+        }
+    }
+
+    /// Keeps `details` under [`Alert::MAX_DETAILS_BYTES`], dropping entries that
+    /// do not fit and marking the result with `"truncated": true`.
+    pub fn cap_details(&mut self) {
+        let mut used = 0usize;
+        let mut truncated = false;
+        self.details.retain(|_, value| {
+            let size = value.to_string().len();
+            if used + size > Self::MAX_DETAILS_BYTES {
+                truncated = true;
+                false
+            } else {
+                used += size;
+                true
+            }
+        });
+        if truncated {
+            self.details
+                .insert("truncated".into(), serde_json::Value::Bool(true));
         }
     }
 }
@@ -125,4 +149,27 @@ pub enum DetectionError {
     Storage(String),
     #[error("config error: {0}")]
     Config(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alert_details_are_capped() {
+        let mut alert = Alert::new("r1", "t", Severity::Low, Source::Process, "s");
+        alert.details.insert(
+            "big".into(),
+            serde_json::json!("x".repeat(Alert::MAX_DETAILS_BYTES + 100)),
+        );
+        alert.details.insert("small".into(), serde_json::json!({"a": 1}));
+
+        alert.cap_details();
+
+        let size = serde_json::to_string(&alert.details).unwrap().len();
+        assert!(size <= Alert::MAX_DETAILS_BYTES + 64, "details must stay bounded");
+        assert_eq!(alert.details.get("truncated"), Some(&serde_json::Value::Bool(true)));
+        assert!(alert.details.contains_key("small"));
+        assert!(!alert.details.contains_key("big"));
+    }
 }
