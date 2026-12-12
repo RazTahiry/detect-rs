@@ -52,6 +52,12 @@ struct Args {
     #[arg(long)]
     api_listen: Option<String>,
 
+    /// Bearer token required by the API, dashboard and WebSocket.
+    /// Authentication is disabled when absent. Pass it as
+    /// `Authorization: Bearer <token>` or `?token=<token>`.
+    #[arg(long)]
+    api_token: Option<String>,
+
     /// Directory of threat-intel blocklists (*.txt, *.list).
     #[arg(long)]
     threat_intel_dir: Option<std::path::PathBuf>,
@@ -179,6 +185,10 @@ async fn main() -> Result<()> {
             .route("/stats", get(api_stats))
             .route("/ws", get(ws_handler))
             .with_state(state);
+        let app = match args.api_token.clone() {
+            Some(token) => app.layer(axum::middleware::from_fn_with_state(token, require_token)),
+            None => app,
+        };
         let addr: SocketAddr = listen.parse().context("invalid api-listen address")?;
         let listener = tokio::net::TcpListener::bind(addr)
             .await
@@ -242,7 +252,8 @@ async fn handle_events(
             }
         }
         let alerts = evaluate(rules, ev);
-        for a in alerts {
+        for mut a in alerts {
+            a.cap_details();
             println!(
                 "[ALERT][{:?}] {} — {} (score {:.2})",
                 a.severity, a.rule_id, a.summary, a.score
@@ -261,7 +272,8 @@ async fn handle_events(
         {
             let mut c = correlator.lock().await;
             let corr_alerts = c.ingest(ev);
-            for a in corr_alerts {
+            for mut a in corr_alerts {
+                a.cap_details();
                 println!(
                     "[CORRELATION][{:?}] {} — {} (score {:.2})",
                     a.severity, a.rule_id, a.summary, a.score
@@ -280,7 +292,8 @@ async fn handle_events(
         // ML
         {
             let mut m = ml.lock().await;
-            if let Some(a) = m.check_event(ev) {
+            if let Some(mut a) = m.check_event(ev) {
+                a.cap_details();
                 println!(
                     "[ML][{:?}] {} — {} (score {:.2})",
                     a.severity, a.rule_id, a.summary, a.score
@@ -300,6 +313,47 @@ async fn handle_events(
 }
 
 // ---------- Web proxy ----------
+
+/// Extracts the additional hop-by-hop header names listed in `Connection`.
+fn connection_tokens(headers: &HeaderMap) -> Vec<String> {
+    headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// RFC 7230 hop-by-hop headers, plus any named by `Connection`.
+fn is_hop_by_hop(name: &str, connection: &[String]) -> bool {
+    const HOP_BY_HOP: &[&str] = &[
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ];
+    let lower = name.to_ascii_lowercase();
+    HOP_BY_HOP.contains(&lower.as_str()) || connection.iter().any(|t| t == &lower)
+}
+
+/// Request headers safe to forward: no hop-by-hop headers, no `Host`
+/// (reqwest derives it from the URL) and no `Content-Length` (derived from the body).
+fn forward_request_header(name: &str, connection: &[String]) -> bool {
+    !is_hop_by_hop(name, connection)
+        && !name.eq_ignore_ascii_case("host")
+        && !name.eq_ignore_ascii_case("content-length")
+}
+
+/// Response headers safe to forward; the body length is recomputed by hyper.
+fn forward_response_header(name: &str, connection: &[String]) -> bool {
+    !is_hop_by_hop(name, connection) && !name.eq_ignore_ascii_case("content-length")
+}
 
 async fn proxy_handler(State(state): State<WebState>, req: Request<Body>) -> Response {
     let method = req.method().clone();
@@ -332,8 +386,11 @@ async fn proxy_handler(State(state): State<WebState>, req: Request<Body>) -> Res
         path_and_query
     );
     let mut rb = state.client.request(method.clone(), &url);
+    let req_connection = connection_tokens(&headers);
     for (k, v) in headers.iter() {
-        rb = rb.header(k, v);
+        if forward_request_header(k.as_str(), &req_connection) {
+            rb = rb.header(k, v);
+        }
     }
     rb = rb.body(body_bytes.to_vec());
 
@@ -343,8 +400,11 @@ async fn proxy_handler(State(state): State<WebState>, req: Request<Body>) -> Res
             let resp_headers = resp.headers().clone();
             let bytes = resp.bytes().await.unwrap_or_default();
             let mut response = Response::builder().status(status);
+            let resp_connection = connection_tokens(&resp_headers);
             for (k, v) in resp_headers.iter() {
-                response = response.header(k, v);
+                if forward_response_header(k.as_str(), &resp_connection) {
+                    response = response.header(k, v);
+                }
             }
             response.body(Body::from(bytes)).unwrap_or_else(|_| {
                 (StatusCode::INTERNAL_SERVER_ERROR, "body error").into_response()
@@ -406,6 +466,54 @@ async fn api_stats(State(state): State<ApiState>) -> Json<serde_json::Value> {
     let na = s.count_alerts().unwrap_or(0);
     let ne = s.count_events().unwrap_or(0);
     Json(serde_json::json!({"alerts": na, "events": ne}))
+}
+
+// ---------- API authentication ----------
+
+/// Compares two strings without short-circuiting on the first differing byte.
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Reads a token from `Authorization: Bearer <token>` or `?token=<token>`.
+fn request_token(req: &Request<Body>) -> Option<String> {
+    if let Some(token) = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    {
+        return Some(token.to_string());
+    }
+    req.uri().query().and_then(|query| {
+        query.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == "token").then(|| collector_web::url_decode(value, true))
+        })
+    })
+}
+
+/// Middleware enforcing `--api-token` on every route except `/health`.
+async fn require_token(
+    State(expected): State<String>,
+    req: Request<Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let authorized = req.uri().path() == "/health"
+        || request_token(&req).is_some_and(|token| constant_time_eq(&token, &expected));
+    if authorized {
+        next.run(req).await
+    } else {
+        (StatusCode::UNAUTHORIZED, "unauthorized").into_response()
+    }
 }
 
 // ---------- WebSocket + Dashboard ----------
@@ -509,6 +617,13 @@ h1{color:var(--accent);margin:0 0 12px 0;font-size:1.4rem}
 <script>
 const alertsBox = document.getElementById('alerts');
 let timelineChart, sevChart;
+const TOKEN = new URLSearchParams(location.search).get('token') || sessionStorage.getItem('detect_token') || '';
+if(TOKEN){ sessionStorage.setItem('detect_token', TOKEN); }
+function api(path){
+  const u = new URL(path, location.origin);
+  if(TOKEN){ u.searchParams.set('token', TOKEN); }
+  return u.toString();
+}
 const sevColors = {Critical:'#f85149',High:'#db6d28',Medium:'#d29922',Low:'#8b949e',Info:'#58a6ff'};
 function initCharts(){
   timelineChart = new Chart(document.getElementById('chartTimeline'), {
@@ -523,7 +638,7 @@ function initCharts(){
   });
 }
 async function loadStats(){
-  const r = await fetch('/stats'); const d = await r.json();
+  const r = await fetch(api('/stats')); const d = await r.json();
   document.getElementById('stat-alerts').textContent = d.alerts;
   document.getElementById('stat-events').textContent = d.events;
 }
@@ -536,7 +651,7 @@ async function loadAlerts(){
   if(src) params.set('source', src);
   if(rule) params.set('rule', rule);
   params.set('limit','200');
-  const r = await fetch('/alerts?' + params.toString());
+  const r = await fetch(api('/alerts?' + params.toString()));
   const data = await r.json();
   alertsBox.innerHTML='';
   const crit = data.filter(a=>a.severity==='Critical').length;
@@ -583,7 +698,7 @@ function updateCharts(list){
   timelineChart.data.datasets[0].data = keys.map(k=>buckets[k]);
   timelineChart.update();
 }
-const ws = new WebSocket('ws://' + location.host + '/ws');
+const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws' + (TOKEN ? '?token=' + encodeURIComponent(TOKEN) : ''));
 const status = document.getElementById('status');
 ws.onopen = () => { status.textContent = '● Connected (real time)'; status.style.color='#3fb950'; };
 ws.onmessage = (e) => {
@@ -775,5 +890,48 @@ mod tests {
 
         headers.remove(header::ORIGIN);
         assert!(origin_allowed(&headers), "non-browser clients send no Origin");
+    }
+
+    #[test]
+    fn token_is_read_from_header_or_query() {
+        let token = "s3cret";
+        let from_header = Request::builder()
+            .uri("/alerts")
+            .header(header::AUTHORIZATION, "Bearer s3cret")
+            .body(Body::empty())
+            .unwrap();
+        assert!(request_token(&from_header).is_some_and(|t| constant_time_eq(&t, token)));
+
+        let from_query = Request::builder()
+            .uri("/ws?foo=1&token=s3cret")
+            .body(Body::empty())
+            .unwrap();
+        assert!(request_token(&from_query).is_some_and(|t| constant_time_eq(&t, token)));
+
+        let wrong = Request::builder()
+            .uri("/alerts?token=nope")
+            .body(Body::empty())
+            .unwrap();
+        assert!(!request_token(&wrong).is_some_and(|t| constant_time_eq(&t, token)));
+
+        let missing = Request::builder().uri("/alerts").body(Body::empty()).unwrap();
+        assert_eq!(request_token(&missing), None);
+    }
+
+    #[test]
+    fn hop_by_hop_headers_are_not_forwarded() {
+        let connection = vec!["x-custom-hop".to_string()];
+
+        assert!(!forward_request_header("Connection", &connection));
+        assert!(!forward_request_header("Transfer-Encoding", &connection));
+        assert!(!forward_request_header("x-custom-hop", &connection));
+        assert!(!forward_request_header("Host", &connection));
+        assert!(!forward_request_header("Content-Length", &connection));
+        assert!(forward_request_header("Content-Type", &connection));
+        assert!(forward_request_header("Authorization", &connection));
+
+        assert!(!forward_response_header("Transfer-Encoding", &connection));
+        assert!(!forward_response_header("Content-Length", &connection));
+        assert!(forward_response_header("Content-Type", &connection));
     }
 }
