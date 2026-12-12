@@ -59,15 +59,17 @@ pub fn inspect_request(
     let body_str = String::from_utf8_lossy(&body[..body.len().min(MAX_BODY_BYTES)]).to_string();
     let body_decoded = url_decode(&body_str, false);
 
-    // Selected headers (user-agent, referer, content-type, x-forwarded-for)
+    // Selected headers (user-agent, referer, content-type, x-forwarded-for).
+    // Credentials are never persisted: only the presence of the header is kept.
     let mut hdr = Map::new();
     for (k, v) in headers {
         let lk = k.to_lowercase();
-        if lk == "user-agent"
+        if lk == "authorization" {
+            hdr.insert(k.clone(), Value::String("[redacted]".into()));
+        } else if lk == "user-agent"
             || lk == "referer"
             || lk == "content-type"
             || lk == "x-forwarded-for"
-            || lk == "authorization"
         {
             hdr.insert(k.clone(), Value::String(v.clone()));
         }
@@ -161,5 +163,14 @@ mod tests {
         assert_eq!(url_decode("%3Cscript%3E", false), "<script>");
         // Invalid UTF-8 is replaced instead of panicking.
         assert_eq!(url_decode("%FF", false), "\u{FFFD}");
+    }
+
+    #[test]
+    fn authorization_header_is_redacted() {
+        let mut h = BTreeMap::new();
+        h.insert("authorization".into(), "Bearer super-secret".into());
+        let ev = inspect_request("GET", "/", None, &h, b"", None, None);
+        assert_eq!(ev.payload["headers"]["authorization"], "[redacted]");
+        assert!(!ev.payload.to_string().contains("super-secret"));
     }
 }

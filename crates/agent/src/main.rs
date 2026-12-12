@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use axum::{
     body::Body,
     extract::State,
-    http::{Request, StatusCode},
+    http::{header, HeaderMap, Request, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
     Json, Router,
@@ -144,15 +144,21 @@ async fn main() -> Result<()> {
             ml: ml.clone(),
             broadcast: broadcast_tx.clone(),
             backend: args.web_backend.clone(),
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(30))
+                .build()
+                .context("building web proxy HTTP client")?,
         };
         let app = Router::new()
             .fallback(proxy_handler)
             .with_state(state);
         let addr: SocketAddr = listen.parse().context("invalid web-listen address")?;
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("binding web proxy to {}", addr))?;
         info!("web proxy listening on {}", addr);
         tokio::spawn(async move {
-            let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
             if let Err(e) = axum::serve(listener, app).await {
                 warn!("web proxy error: {}", e);
             }
@@ -174,9 +180,11 @@ async fn main() -> Result<()> {
             .route("/ws", get(ws_handler))
             .with_state(state);
         let addr: SocketAddr = listen.parse().context("invalid api-listen address")?;
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("binding REST API to {}", addr))?;
         info!("REST API listening on {}", addr);
         tokio::spawn(async move {
-            let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
             if let Err(e) = axum::serve(listener, app).await {
                 warn!("API error: {}", e);
             }
@@ -191,13 +199,20 @@ async fn main() -> Result<()> {
         }
         iter += 1;
 
-        let infos = proc_collector.snapshot();
-        match proc_collector.analyze(&infos) {
+        // Collection and /proc parsing are blocking; keep them off the async workers.
+        let process_events = tokio::task::block_in_place(|| {
+            let infos = proc_collector.snapshot();
+            proc_collector.analyze(&infos)
+        });
+        match process_events {
             Ok(events) => handle_events(&events, &rules, &store, &correlator, &ml, &broadcast_tx).await,
             Err(e) => warn!("process analysis error: {}", e),
         }
 
-        match network_scan(&threat_intel, &mut network_suppressor) {
+        let network_events = tokio::task::block_in_place(|| {
+            network_scan(&threat_intel, &mut network_suppressor)
+        });
+        match network_events {
             Ok(events) => handle_events(&events, &rules, &store, &correlator, &ml, &broadcast_tx).await,
             Err(e) => warn!("network scan error: {}", e),
         }
@@ -398,11 +413,31 @@ async fn api_stats(State(state): State<ApiState>) -> Json<serde_json::Value> {
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::Html;
 
+/// Allows WebSocket upgrades only from the dashboard's own origin.
+/// Non-browser clients that send no `Origin` header are allowed.
+fn origin_allowed(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    origin
+        .split_once("://")
+        .map(|(_, authority)| authority.eq_ignore_ascii_case(host))
+        .unwrap_or(false)
+}
+
 async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<ApiState>,
-) -> impl IntoResponse {
+    headers: HeaderMap,
+) -> Response {
+    if !origin_allowed(&headers) {
+        return (StatusCode::FORBIDDEN, "forbidden origin").into_response();
+    }
     ws.on_upgrade(move |socket| ws_loop(socket, state.broadcast))
+        .into_response()
 }
 
 async fn ws_loop(mut socket: WebSocket, broadcast: broadcast::Sender<String>) {
@@ -726,5 +761,19 @@ mod tests {
         assert!(s.allow("1.2.3.4:4444"));
         assert!(!s.allow("1.2.3.4:4444"), "same key is suppressed within the TTL");
         assert!(s.allow("1.2.3.4:4445"), "different key is not suppressed");
+    }
+
+    #[test]
+    fn ws_origin_must_match_host() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "127.0.0.1:9090".parse().unwrap());
+        headers.insert(header::ORIGIN, "http://127.0.0.1:9090".parse().unwrap());
+        assert!(origin_allowed(&headers));
+
+        headers.insert(header::ORIGIN, "http://evil.example".parse().unwrap());
+        assert!(!origin_allowed(&headers), "foreign origin must be rejected");
+
+        headers.remove(header::ORIGIN);
+        assert!(origin_allowed(&headers), "non-browser clients send no Origin");
     }
 }

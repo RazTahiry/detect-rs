@@ -35,3 +35,5 @@ flamegraph.svg
 *.profraw
 /coverage/
 tarpaulin-report.html
+
+ROADMAP.md
