@@ -193,4 +193,47 @@ mod tests {
         );
         assert!(s.allow("1.2.3.4:4445"), "different key is not suppressed");
     }
+
+    #[test]
+    fn parse_hex_ip_edge_cases() {
+        use std::net::IpAddr;
+        // /proc/net/tcp stores IPv4 little-endian.
+        assert_eq!(
+            parse_hex_ip("0100007F"),
+            Some(IpAddr::from([127, 0, 0, 1])),
+            "loopback in /proc form"
+        );
+        assert_eq!(parse_hex_ip("0100007f"), parse_hex_ip("0100007F"));
+        assert_eq!(parse_hex_ip(""), None);
+        assert_eq!(parse_hex_ip("0100007"), None, "odd length rejected");
+        assert_eq!(parse_hex_ip("ZZZZZZZZ"), None, "non-hex rejected");
+        assert_eq!(parse_hex_ip("0000000000000000000000000000000G"), None);
+        // IPv6 form: 32 hex chars.
+        let v6 = parse_hex_ip("00000000000000000000000001000000");
+        assert_eq!(
+            v6,
+            Some(IpAddr::from([
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+            ]))
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmark: run with cargo test -- --ignored bench_parse_hex_ip"]
+    fn bench_parse_hex_ip() {
+        let samples = ["0100007F", "1E1B0A0A", "00000000000000000000000001000000"];
+        let start = std::time::Instant::now();
+        let mut hits = 0usize;
+        for _ in 0..100_000 {
+            for sample in samples {
+                if parse_hex_ip(sample).is_some() {
+                    hits += 1;
+                }
+            }
+        }
+        eprintln!(
+            "parse_hex_ip: 300k parses in {:?} ({hits} hits)",
+            start.elapsed()
+        );
+    }
 }

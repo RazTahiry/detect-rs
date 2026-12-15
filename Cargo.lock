@@ -503,6 +503,7 @@ dependencies = [
  "detect-detector",
  "detect-storage",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "serde_yaml",
