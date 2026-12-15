@@ -438,6 +438,63 @@ mod tests {
         let compiled = compile_rules(&rules);
         assert!(!compiled[0].matches(&event("x", serde_json::json!({}))));
     }
+
+    /// Malformed YAML must produce errors, never panics.
+    #[test]
+    fn malformed_yaml_is_an_error_not_a_panic() {
+        for bad in [
+            "",
+            "- just a string",
+            "- id: [unclosed",
+            "id: 42\ntitle: true\ndetection: nope",
+            "- id: x\n  title: y\n  detection:\n    selection: [1, 2]",
+        ] {
+            let parsed: Result<Vec<Rule>, _> = serde_yaml::from_str(bad);
+            if let Ok(rules) = parsed {
+                // Structurally valid but semantically odd input must still
+                // compile and evaluate without panicking.
+                let compiled = compile_rules(&rules);
+                let _ = evaluate(&compiled, &event("x", serde_json::json!({})));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark: run with cargo test -- --ignored bench_rule_evaluation"]
+    fn bench_rule_evaluation() {
+        let yaml = r#"
+- id: w1
+  title: sqli
+  level: critical
+  detection:
+    selection:
+      kind: http_request
+      payload.query|contains: ["union select", "' or 1=1"]
+- id: w2
+  title: exe
+  level: high
+  detection:
+    selection:
+      payload.exe|regex: "^/tmp/.*"
+"#;
+        let rules: Vec<Rule> = serde_yaml::from_str(yaml).unwrap();
+        let compiled = compile_rules(&rules);
+        let ev = event(
+            "http_request",
+            serde_json::json!({"query": "id=1 union select password", "exe": "/tmp/evil"}),
+        );
+        let start = std::time::Instant::now();
+        let mut alerts = 0usize;
+        for _ in 0..20_000 {
+            alerts += evaluate(&compiled, &ev).len();
+        }
+        eprintln!(
+            "evaluate: 20k events x {} rules in {:?} ({} alerts)",
+            compiled.len(),
+            start.elapsed(),
+            alerts
+        );
+    }
 }
 pub mod correlation;
 pub mod ml;

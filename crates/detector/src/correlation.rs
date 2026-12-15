@@ -230,4 +230,52 @@ mod tests {
             "stale dedup entries must be pruned"
         );
     }
+
+    #[test]
+    fn events_outside_window_do_not_correlate() {
+        let rules = vec![CorrelationRule {
+            id: "c3".into(),
+            title: "stale".into(),
+            level: "high".into(),
+            window_seconds: 60,
+            all_of: vec!["a".into(), "b".into()],
+            min_events: 2,
+        }];
+        let mut corr = Correlator::new(rules, Duration::from_secs(60));
+
+        let mut stale = Event::new(Source::Process, "a", Severity::Low, serde_json::json!({}));
+        stale.timestamp = chrono::Utc::now() - chrono::Duration::seconds(3600);
+        assert!(corr.ingest(&stale).is_empty());
+
+        let fresh = Event::new(Source::Process, "b", Severity::Low, serde_json::json!({}));
+        assert!(
+            corr.ingest(&fresh).is_empty(),
+            "a stale first event must not complete the chain"
+        );
+    }
+
+    #[test]
+    fn cooldown_suppresses_repeat_alert() {
+        let rules = vec![CorrelationRule {
+            id: "c4".into(),
+            title: "cooldown".into(),
+            level: "high".into(),
+            window_seconds: 300,
+            all_of: vec!["a".into(), "b".into()],
+            min_events: 2,
+        }];
+        let mut corr = Correlator::new(rules, Duration::from_secs(300));
+        let ev =
+            |kind: &str| Event::new(Source::Process, kind, Severity::Low, serde_json::json!({}));
+
+        assert!(corr.ingest(&ev("a")).is_empty());
+        assert_eq!(corr.ingest(&ev("b")).len(), 1);
+
+        // A fresh pair inside the cooldown window must not re-alert.
+        assert!(corr.ingest(&ev("a")).is_empty());
+        assert!(
+            corr.ingest(&ev("b")).is_empty(),
+            "cooldown should suppress the second alert"
+        );
+    }
 }
