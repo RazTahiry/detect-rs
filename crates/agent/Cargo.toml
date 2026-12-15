@@ -23,12 +23,8 @@ config.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-chrono.workspace = true
 axum.workspace = true
 reqwest.workspace = true
-futures-util.workspace = true
-http.workspace = true
-bytes.workspace = true
 
 [dev-dependencies]
 serde_yaml.workspace = true
