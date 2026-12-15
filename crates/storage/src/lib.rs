@@ -28,6 +28,8 @@ impl Store {
         self.conn
             .execute_batch(
                 r#"
+                PRAGMA journal_mode = WAL;
+                PRAGMA synchronous = NORMAL;
                 CREATE TABLE IF NOT EXISTS events (
                     id TEXT PRIMARY KEY,
                     timestamp TEXT NOT NULL,
@@ -50,6 +52,11 @@ impl Store {
                     event_ids TEXT NOT NULL,
                     details TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events (timestamp);
+                CREATE INDEX IF NOT EXISTS idx_events_kind ON events (kind);
+                CREATE INDEX IF NOT EXISTS idx_alerts_created_at ON alerts (created_at);
+                CREATE INDEX IF NOT EXISTS idx_alerts_severity ON alerts (severity);
+                CREATE INDEX IF NOT EXISTS idx_alerts_source ON alerts (source);
                 "#,
             )
             .map_err(|e| DetectionError::Storage(e.to_string()))?;
@@ -57,22 +64,62 @@ impl Store {
     }
 
     pub fn insert_event(&self, e: &Event) -> Result<(), DetectionError> {
-        let payload = serde_json::to_string(&e.payload).map_err(DetectionError::Serde)?;
-        self.conn
-            .execute(
-                "INSERT OR REPLACE INTO events (id, timestamp, source, kind, severity, host, payload) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                params![
-                    e.id.to_string(),
-                    e.timestamp.to_rfc3339(),
-                    e.source.to_string(),
-                    e.kind,
-                    e.severity.to_string(),
-                    e.host,
-                    payload,
-                ],
-            )
-            .map_err(|e| DetectionError::Storage(e.to_string()))?;
-        Ok(())
+        self.insert_events(std::slice::from_ref(e))
+    }
+
+    /// Inserts many events in a single transaction.
+    pub fn insert_events(&self, events: &[Event]) -> Result<(), DetectionError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let map_err = |e: rusqlite::Error| DetectionError::Storage(e.to_string());
+        self.conn.execute_batch("BEGIN").map_err(map_err)?;
+        let result = (|| {
+            for e in events {
+                let payload = serde_json::to_string(&e.payload).map_err(DetectionError::Serde)?;
+                self.conn
+                    .execute(
+                        "INSERT OR REPLACE INTO events (id, timestamp, source, kind, severity, host, payload) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                        params![
+                            e.id.to_string(),
+                            e.timestamp.to_rfc3339(),
+                            e.source.to_string(),
+                            e.kind,
+                            e.severity.to_string(),
+                            e.host,
+                            payload,
+                        ],
+                    )
+                    .map_err(map_err)?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => self.conn.execute_batch("COMMIT").map_err(map_err),
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    /// Deletes events and alerts strictly older than `cutoff`.
+    /// Returns the total number of rows removed.
+    pub fn prune_older_than(
+        &self,
+        cutoff: chrono::DateTime<chrono::Utc>,
+    ) -> Result<usize, DetectionError> {
+        let cutoff = cutoff.to_rfc3339();
+        let map_err = |e: rusqlite::Error| DetectionError::Storage(e.to_string());
+        let events = self
+            .conn
+            .execute("DELETE FROM events WHERE timestamp < ?1", params![cutoff])
+            .map_err(map_err)?;
+        let alerts = self
+            .conn
+            .execute("DELETE FROM alerts WHERE created_at < ?1", params![cutoff])
+            .map_err(map_err)?;
+        Ok(events + alerts)
     }
 
     pub fn insert_alert(&self, a: &Alert) -> Result<(), DetectionError> {
@@ -276,5 +323,30 @@ mod tests {
         let events = store.list_events(10).unwrap();
         assert_eq!(events[0].source, Source::Process);
         assert_eq!(events[0].severity, Severity::Medium);
+    }
+
+    #[test]
+    fn batch_insert_and_prune() {
+        let store = Store::open_in_memory().unwrap();
+        let events: Vec<Event> = (0..3)
+            .map(|_| Event::new(Source::Process, "k", Severity::Low, serde_json::json!({})))
+            .collect();
+        store.insert_events(&events).unwrap();
+        assert_eq!(store.count_events().unwrap(), 3);
+
+        // Age one row into the past, then prune everything older than yesterday.
+        let old = (chrono::Utc::now() - chrono::Duration::days(2)).to_rfc3339();
+        store
+            .conn
+            .execute(
+                "UPDATE events SET timestamp = ?1 WHERE id = ?2",
+                params![old, events[0].id.to_string()],
+            )
+            .unwrap();
+        let removed = store
+            .prune_older_than(chrono::Utc::now() - chrono::Duration::days(1))
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(store.count_events().unwrap(), 2);
     }
 }

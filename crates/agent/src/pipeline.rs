@@ -37,14 +37,14 @@ impl Pipeline {
 
     /// Stores an event, runs every detector on it and broadcasts resulting alerts.
     pub async fn ingest(&self, events: &[Event]) {
-        for ev in events {
-            {
-                let s = self.store.lock().await;
-                if let Err(e) = s.insert_event(ev) {
-                    warn!("insert event: {}", e);
-                }
+        {
+            let s = self.store.lock().await;
+            if let Err(e) = s.insert_events(events) {
+                warn!("insert events: {}", e);
             }
+        }
 
+        for ev in events {
             for mut alert in evaluate(&self.rules, ev) {
                 alert.cap_details();
                 self.emit(alert, "[ALERT]").await;
