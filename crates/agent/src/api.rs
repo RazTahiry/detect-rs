@@ -12,17 +12,23 @@ use axum::{
 use collector_web::url_decode;
 use detect_storage::Store;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::{broadcast, Mutex};
 
 #[derive(Clone)]
 pub(crate) struct ApiState {
     store: Arc<Mutex<Store>>,
     broadcast: broadcast::Sender<String>,
+    started_at: Instant,
 }
 
 impl ApiState {
     pub(crate) fn new(store: Arc<Mutex<Store>>, broadcast: broadcast::Sender<String>) -> Self {
-        Self { store, broadcast }
+        Self {
+            store,
+            broadcast,
+            started_at: Instant::now(),
+        }
     }
 }
 
@@ -35,6 +41,7 @@ pub(crate) fn router(state: ApiState, token: Option<String>) -> Router {
         .route("/alerts", get(api_alerts))
         .route("/events", get(api_events))
         .route("/stats", get(api_stats))
+        .route("/metrics", get(api_metrics))
         .route("/ws", get(ws_handler))
         .with_state(state);
     match token {
@@ -93,6 +100,32 @@ async fn api_stats(State(state): State<ApiState>) -> Json<serde_json::Value> {
     let na = s.count_alerts().unwrap_or(0);
     let ne = s.count_events().unwrap_or(0);
     Json(serde_json::json!({"alerts": na, "events": ne}))
+}
+
+/// Minimal Prometheus exposition: totals from the store plus process uptime.
+async fn api_metrics(State(state): State<ApiState>) -> Response {
+    let (na, ne) = {
+        let s = state.store.lock().await;
+        (s.count_alerts().unwrap_or(0), s.count_events().unwrap_or(0))
+    };
+    let uptime = state.started_at.elapsed().as_secs();
+    let body = format!(
+        "# HELP detect_alerts_total Total alerts stored\n\
+         # TYPE detect_alerts_total gauge\n\
+         detect_alerts_total {na}\n\
+         # HELP detect_events_total Total events stored\n\
+         # TYPE detect_events_total gauge\n\
+         detect_events_total {ne}\n\
+         # HELP detect_uptime_seconds Seconds since the API started\n\
+         # TYPE detect_uptime_seconds gauge\n\
+         detect_uptime_seconds {uptime}\n"
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        "text/plain; version=0.0.4".parse().unwrap(),
+    );
+    (headers, body).into_response()
 }
 
 /// Compares two strings without short-circuiting on the first differing byte.

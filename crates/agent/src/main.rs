@@ -3,6 +3,7 @@ use clap::Parser;
 use detect_detector::{compile_rules, load_rules_from_dir};
 use detect_storage::Store;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, Mutex};
@@ -77,6 +78,14 @@ struct Args {
     /// Correlation rules file.
     #[arg(long, default_value = "rules/correlation.yml")]
     correlation_rules: std::path::PathBuf,
+
+    /// Log output format.
+    #[arg(long, value_parser = ["text", "json"], default_value = "text")]
+    log_format: String,
+
+    /// Delete events and alerts older than this many days at startup. 0 disables.
+    #[arg(long)]
+    retention_days: Option<u64>,
 }
 
 /// Config file used when `--config` is not given, if it exists.
@@ -95,6 +104,8 @@ struct FileConfig {
     cpu_threshold_percent: Option<f32>,
     #[serde(default)]
     iterations: Option<u64>,
+    #[serde(default)]
+    retention_days: Option<u64>,
 }
 
 /// Effective settings after applying CLI > config file > built-in defaults.
@@ -105,6 +116,7 @@ struct ResolvedConfig {
     interval: u64,
     cpu_threshold: f32,
     iterations: u64,
+    retention_days: u64,
 }
 
 fn pick<T: Clone>(cli: Option<T>, file: Option<T>, fallback: T) -> T {
@@ -126,16 +138,17 @@ fn resolve(args: &Args, file: &FileConfig) -> ResolvedConfig {
         interval: pick(args.interval, file.scan_interval_seconds, 10),
         cpu_threshold: pick(args.cpu_threshold, file.cpu_threshold_percent, 80.0),
         iterations: pick(args.iterations, file.iterations, 0),
+        retention_days: pick(args.retention_days, file.retention_days, 0),
     }
 }
 
 fn load_file_config_str(content: &str) -> Result<FileConfig> {
-    Ok(config::Config::builder()
+    config::Config::builder()
         .add_source(config::File::from_str(content, config::FileFormat::Toml))
         .build()
         .context("invalid configuration")?
         .try_deserialize()
-        .context("invalid configuration values")?)
+        .context("invalid configuration values")
 }
 
 fn load_file_config(path: &std::path::Path) -> Result<FileConfig> {
@@ -146,11 +159,14 @@ fn load_file_config(path: &std::path::Path) -> Result<FileConfig> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
-
     let args = Args::parse();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env());
+    if args.log_format == "json" {
+        subscriber.json().init();
+    } else {
+        subscriber.init();
+    }
     info!("detect-agent started");
 
     let file_config = match &args.config {
@@ -204,6 +220,16 @@ async fn main() -> Result<()> {
 
     let store = Store::open(&cfg.db).context("opening the database")?;
     info!("SQLite database: {}", cfg.db.display());
+    if cfg.retention_days > 0 {
+        let cutoff = chrono::Utc::now() - chrono::Duration::days(cfg.retention_days as i64);
+        match store.prune_older_than(cutoff) {
+            Ok(removed) => info!(
+                "pruned {} rows older than {} days",
+                removed, cfg.retention_days
+            ),
+            Err(e) => warn!("retention prune failed: {}", e),
+        }
+    }
     let store = Arc::new(Mutex::new(store));
 
     let ml = Arc::new(Mutex::new(
@@ -267,9 +293,40 @@ async fn main() -> Result<()> {
         });
     }
 
+    // --- Graceful shutdown (SIGINT/SIGTERM) ---
+    let shutdown = Arc::new(AtomicBool::new(false));
+    {
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            #[cfg(unix)]
+            {
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                    Ok(mut term) => {
+                        tokio::select! {
+                            _ = tokio::signal::ctrl_c() => {},
+                            _ = term.recv() => {},
+                        }
+                    }
+                    Err(_) => {
+                        let _ = tokio::signal::ctrl_c().await;
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+            shutdown.store(true, Ordering::SeqCst);
+        });
+    }
+
     // --- Scan loop ---
     let mut iter: u64 = 0;
     loop {
+        if shutdown.load(Ordering::SeqCst) {
+            info!("shutdown signal received");
+            break;
+        }
         if cfg.iterations > 0 && iter >= cfg.iterations {
             break;
         }
@@ -277,6 +334,9 @@ async fn main() -> Result<()> {
 
         // Collection and /proc parsing are blocking; keep them off the async workers.
         for source in &mut sources {
+            if shutdown.load(Ordering::SeqCst) {
+                break;
+            }
             let name = source.name().to_string();
             match tokio::task::block_in_place(|| source.scan()) {
                 Ok(events) => pipeline.ingest(&events).await,
@@ -285,7 +345,13 @@ async fn main() -> Result<()> {
         }
 
         if cfg.iterations == 0 {
-            tokio::time::sleep(Duration::from_secs(cfg.interval)).await;
+            // Sleep in small steps so shutdown stays responsive.
+            for _ in 0..cfg.interval.saturating_mul(5) {
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
         }
     }
 
@@ -312,6 +378,8 @@ mod tests {
             threat_intel_dir: None,
             threat_intel_url: None,
             correlation_rules: std::path::PathBuf::from("rules/correlation.yml"),
+            log_format: "text".into(),
+            retention_days: None,
         }
     }
 
