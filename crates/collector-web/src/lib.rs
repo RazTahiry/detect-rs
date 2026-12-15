@@ -173,4 +173,44 @@ mod tests {
         assert_eq!(ev.payload["headers"]["authorization"], "[redacted]");
         assert!(!ev.payload.to_string().contains("super-secret"));
     }
+
+    /// Deterministic fuzz-style sweep: arbitrary %-laden inputs must never
+    /// panic and always yield valid UTF-8 (a `String` by construction).
+    #[test]
+    fn url_decode_never_panics_on_random_inputs() {
+        let alphabet: &[u8] = b"ab%2fFG+%\x00\xff\xc3\xa9zz%&=";
+        let mut state: u64 = 0x9e3779b97f4a7c15;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..2000 {
+            let len = (next() % 64) as usize;
+            let bytes: Vec<u8> = (0..len)
+                .map(|_| alphabet[(next() as usize) % alphabet.len()])
+                .collect();
+            let input = String::from_utf8_lossy(&bytes).into_owned();
+            let decoded = url_decode(&input, next() % 2 == 0);
+            // Round-trip through bytes: output must always be valid UTF-8.
+            assert!(std::str::from_utf8(decoded.as_bytes()).is_ok());
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark: run with cargo test -- --ignored bench_url_decode"]
+    fn bench_url_decode() {
+        let input = "/search?q=%3Cscript%3Ealert(1)%3C%2Fscript%3E&x=%27%20OR%201%3D1--";
+        let start = std::time::Instant::now();
+        let mut total = 0usize;
+        for _ in 0..100_000 {
+            total += url_decode(input, true).len();
+        }
+        eprintln!(
+            "url_decode: 100k iterations in {:?} ({} bytes)",
+            start.elapsed(),
+            total
+        );
+    }
 }
