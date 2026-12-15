@@ -63,9 +63,9 @@ impl Store {
                 params![
                     e.id.to_string(),
                     e.timestamp.to_rfc3339(),
-                    format!("{:?}", e.source),
+                    e.source.to_string(),
                     e.kind,
-                    format!("{:?}", e.severity),
+                    e.severity.to_string(),
                     e.host,
                     payload,
                 ],
@@ -84,9 +84,9 @@ impl Store {
                     a.id.to_string(),
                     a.rule_id,
                     a.title,
-                    format!("{:?}", a.severity),
+                    a.severity.to_string(),
                     a.score,
-                    format!("{:?}", a.source),
+                    a.source.to_string(),
                     a.summary,
                     a.host,
                     a.created_at.to_rfc3339(),
@@ -140,22 +140,8 @@ impl Store {
         for r in rows {
             let (id, rule_id, title, sev_str, score, src_str, summary, host, created, eids_json, details_json) =
                 r.map_err(|e| DetectionError::Storage(e.to_string()))?;
-            let severity = match sev_str.as_str() {
-                "Info" => detect_core::Severity::Info,
-                "Low" => detect_core::Severity::Low,
-                "Medium" => detect_core::Severity::Medium,
-                "High" => detect_core::Severity::High,
-                "Critical" => detect_core::Severity::Critical,
-                _ => detect_core::Severity::Medium,
-            };
-            let source = match src_str.as_str() {
-                "Process" => detect_core::Source::Process,
-                "Network" => detect_core::Source::Network,
-                "WebRequest" => detect_core::Source::WebRequest,
-                "File" => detect_core::Source::File,
-                "Auth" => detect_core::Source::Auth,
-                _ => detect_core::Source::Process,
-            };
+            let severity = sev_str.parse().unwrap_or_default();
+            let source = src_str.parse().unwrap_or_default();
             let created_at = chrono::DateTime::parse_from_rfc3339(&created)
                 .map(|d| d.with_timezone(&chrono::Utc))
                 .unwrap_or_else(|_| chrono::Utc::now());
@@ -163,7 +149,7 @@ impl Store {
                 serde_json::from_str(&eids_json).unwrap_or_default();
             let details: std::collections::BTreeMap<String, serde_json::Value> =
                 serde_json::from_str(&details_json).unwrap_or_default();
-            let mut alert = Alert {
+            out.push(Alert {
                 id: uuid::Uuid::parse_str(&id).unwrap_or_else(|_| uuid::Uuid::new_v4()),
                 rule_id,
                 title,
@@ -175,9 +161,7 @@ impl Store {
                 created_at,
                 event_ids,
                 details,
-            };
-            let _ = &mut alert;
-            out.push(alert);
+            });
         }
         Ok(out)
     }
@@ -206,22 +190,8 @@ impl Store {
         for r in rows {
             let (id, ts, src, kind, sev, host, payload) =
                 r.map_err(|e| DetectionError::Storage(e.to_string()))?;
-            let source = match src.as_str() {
-                "Process" => detect_core::Source::Process,
-                "Network" => detect_core::Source::Network,
-                "WebRequest" => detect_core::Source::WebRequest,
-                "File" => detect_core::Source::File,
-                "Auth" => detect_core::Source::Auth,
-                _ => detect_core::Source::Process,
-            };
-            let severity = match sev.as_str() {
-                "Info" => detect_core::Severity::Info,
-                "Low" => detect_core::Severity::Low,
-                "Medium" => detect_core::Severity::Medium,
-                "High" => detect_core::Severity::High,
-                "Critical" => detect_core::Severity::Critical,
-                _ => detect_core::Severity::Medium,
-            };
+            let source = src.parse().unwrap_or_default();
+            let severity = sev.parse().unwrap_or_default();
             let timestamp = chrono::DateTime::parse_from_rfc3339(&ts)
                 .map(|d| d.with_timezone(&chrono::Utc))
                 .unwrap_or_else(|_| chrono::Utc::now());
@@ -249,8 +219,29 @@ mod tests {
     #[test]
     fn store_roundtrip() {
         let store = Store::open_in_memory().unwrap();
-        let ev = Event::new(Source::Process, "test_kind", Severity::Low, serde_json::json!({}));
+        let ev = Event::new(Source::WebRequest, "test_kind", Severity::High, serde_json::json!({}));
         store.insert_event(&ev).unwrap();
         assert_eq!(store.count_events().unwrap(), 1);
+
+        let events = store.list_events(10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].source, Source::WebRequest);
+        assert_eq!(events[0].severity, Severity::High);
+    }
+
+    #[test]
+    fn unknown_stored_enums_fall_back_to_default() {
+        let store = Store::open_in_memory().unwrap();
+        let ev = Event::new(Source::Process, "test_kind", Severity::Low, serde_json::json!({}));
+        store.insert_event(&ev).unwrap();
+        // Simulate a row written by a newer/older build with different names.
+        store
+            .conn
+            .execute("UPDATE events SET source = 'Bogus', severity = 'Bogus'", [])
+            .unwrap();
+
+        let events = store.list_events(10).unwrap();
+        assert_eq!(events[0].source, Source::Process);
+        assert_eq!(events[0].severity, Severity::Medium);
     }
 }

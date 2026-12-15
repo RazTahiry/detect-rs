@@ -3,13 +3,30 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+/// Error returned when a string cannot be parsed into a domain enum.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseEnumError(pub String);
+
+impl fmt::Display for ParseEnumError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "unknown value: {:?}", self.0)
+    }
+}
+
+impl std::error::Error for ParseEnumError {}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Info,
     Low,
+    #[default]
     Medium,
     High,
     Critical,
@@ -27,14 +44,75 @@ impl Severity {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Stable wire form (`"Critical"`, ...), identical to the names historically
+/// written to SQLite via `Debug`.
+impl fmt::Display for Severity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Info => "Info",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::Critical => "Critical",
+        };
+        f.write_str(name)
+    }
+}
+
+impl FromStr for Severity {
+    type Err = ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "info" => Ok(Self::Info),
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "critical" => Ok(Self::Critical),
+            _ => Err(ParseEnumError(s.to_string())),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
+    #[default]
     Process,
     Network,
     WebRequest,
     File,
     Auth,
+}
+
+/// Stable wire form (`"WebRequest"`, ...), identical to the names historically
+/// written to SQLite via `Debug`.
+impl fmt::Display for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Process => "Process",
+            Self::Network => "Network",
+            Self::WebRequest => "WebRequest",
+            Self::File => "File",
+            Self::Auth => "Auth",
+        };
+        f.write_str(name)
+    }
+}
+
+impl FromStr for Source {
+    type Err = ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "process" => Ok(Self::Process),
+            "network" => Ok(Self::Network),
+            "webrequest" | "web_request" | "web" => Ok(Self::WebRequest),
+            "file" => Ok(Self::File),
+            "auth" => Ok(Self::Auth),
+            _ => Err(ParseEnumError(s.to_string())),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,6 +232,49 @@ pub enum DetectionError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn severity_display_from_str_roundtrip() {
+        for severity in [
+            Severity::Info,
+            Severity::Low,
+            Severity::Medium,
+            Severity::High,
+            Severity::Critical,
+        ] {
+            assert_eq!(severity.to_string().parse::<Severity>().unwrap(), severity);
+            assert_eq!(
+                severity.to_string().to_lowercase().parse::<Severity>().unwrap(),
+                severity,
+                "parsing is case-insensitive"
+            );
+        }
+        assert_eq!(Severity::Critical.to_string(), "Critical");
+        assert_eq!(Severity::default(), Severity::Medium);
+        assert!("bogus".parse::<Severity>().is_err());
+    }
+
+    #[test]
+    fn source_display_from_str_roundtrip() {
+        for source in [
+            Source::Process,
+            Source::Network,
+            Source::WebRequest,
+            Source::File,
+            Source::Auth,
+        ] {
+            assert_eq!(source.to_string().parse::<Source>().unwrap(), source);
+            assert_eq!(
+                source.to_string().to_lowercase().parse::<Source>().unwrap(),
+                source,
+                "parsing is case-insensitive"
+            );
+        }
+        assert_eq!(Source::WebRequest.to_string(), "WebRequest");
+        assert_eq!("web_request".parse::<Source>().unwrap(), Source::WebRequest);
+        assert_eq!(Source::default(), Source::Process);
+        assert!("bogus".parse::<Source>().is_err());
+    }
 
     #[test]
     fn alert_details_are_capped() {
