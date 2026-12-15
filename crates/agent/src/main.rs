@@ -25,20 +25,24 @@ use threat_intel::ThreatIntel;
 #[derive(Parser, Debug)]
 #[command(name = "detect-agent", version, about = "Lightweight process/network/web detector")]
 struct Args {
-    #[arg(long, default_value = "rules")]
-    rules: std::path::PathBuf,
+    /// Config file (TOML). Defaults to `config/default.toml` when it exists.
+    #[arg(long)]
+    config: Option<std::path::PathBuf>,
 
-    #[arg(long, default_value = "detect.db")]
-    db: std::path::PathBuf,
+    #[arg(long)]
+    rules: Option<std::path::PathBuf>,
 
-    #[arg(long, default_value_t = 10)]
-    interval: u64,
+    #[arg(long)]
+    db: Option<std::path::PathBuf>,
 
-    #[arg(long, default_value_t = 80.0)]
-    cpu_threshold: f32,
+    #[arg(long)]
+    interval: Option<u64>,
 
-    #[arg(long, default_value_t = 0)]
-    iterations: u64,
+    #[arg(long)]
+    cpu_threshold: Option<f32>,
+
+    #[arg(long)]
+    iterations: Option<u64>,
 
     /// Listen address for the web proxy (e.g. 0.0.0.0:8088). Disabled if absent.
     #[arg(long)]
@@ -71,6 +75,71 @@ struct Args {
     correlation_rules: std::path::PathBuf,
 }
 
+/// Config file used when `--config` is not given, if it exists.
+const DEFAULT_CONFIG_PATH: &str = "config/default.toml";
+
+/// Values that may be set in the TOML config file (all optional).
+#[derive(Debug, Default, serde::Deserialize)]
+struct FileConfig {
+    #[serde(default)]
+    rules_dir: Option<String>,
+    #[serde(default)]
+    db_path: Option<String>,
+    #[serde(default)]
+    scan_interval_seconds: Option<u64>,
+    #[serde(default)]
+    cpu_threshold_percent: Option<f32>,
+    #[serde(default)]
+    iterations: Option<u64>,
+}
+
+/// Effective settings after applying CLI > config file > built-in defaults.
+#[derive(Debug, PartialEq)]
+struct ResolvedConfig {
+    rules: std::path::PathBuf,
+    db: std::path::PathBuf,
+    interval: u64,
+    cpu_threshold: f32,
+    iterations: u64,
+}
+
+fn pick<T: Clone>(cli: Option<T>, file: Option<T>, fallback: T) -> T {
+    cli.or(file).unwrap_or(fallback)
+}
+
+fn resolve(args: &Args, file: &FileConfig) -> ResolvedConfig {
+    ResolvedConfig {
+        rules: pick(
+            args.rules.clone(),
+            file.rules_dir.clone().map(std::path::PathBuf::from),
+            std::path::PathBuf::from("rules"),
+        ),
+        db: pick(
+            args.db.clone(),
+            file.db_path.clone().map(std::path::PathBuf::from),
+            std::path::PathBuf::from("detect.db"),
+        ),
+        interval: pick(args.interval, file.scan_interval_seconds, 10),
+        cpu_threshold: pick(args.cpu_threshold, file.cpu_threshold_percent, 80.0),
+        iterations: pick(args.iterations, file.iterations, 0),
+    }
+}
+
+fn load_file_config_str(content: &str) -> Result<FileConfig> {
+    Ok(config::Config::builder()
+        .add_source(config::File::from_str(content, config::FileFormat::Toml))
+        .build()
+        .context("invalid configuration")?
+        .try_deserialize()
+        .context("invalid configuration values")?)
+}
+
+fn load_file_config(path: &std::path::Path) -> Result<FileConfig> {
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("reading config file {}", path.display()))?;
+    load_file_config_str(&content)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -80,8 +149,22 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     info!("detect-agent started");
 
-    let rules = load_rules_from_dir(&args.rules).context("loading rules")?;
-    info!("{} rules loaded from {}", rules.len(), args.rules.display());
+    let file_config = match &args.config {
+        Some(path) => load_file_config(path)?,
+        None => {
+            let default_path = std::path::Path::new(DEFAULT_CONFIG_PATH);
+            if default_path.exists() {
+                info!("loading configuration from {}", default_path.display());
+                load_file_config(default_path)?
+            } else {
+                FileConfig::default()
+            }
+        }
+    };
+    let cfg = resolve(&args, &file_config);
+
+    let rules = load_rules_from_dir(&cfg.rules).context("loading rules")?;
+    info!("{} rules loaded from {}", rules.len(), cfg.rules.display());
     let rules = Arc::new(compile_rules(&rules));
 
     // Correlation
@@ -89,7 +172,7 @@ async fn main() -> Result<()> {
         detect_detector::correlation::Correlator::load_rules_from_file(&args.correlation_rules)
             .unwrap_or_default()
     } else {
-        detect_detector::correlation::Correlator::load_rules_from_dir(&args.rules)
+        detect_detector::correlation::Correlator::load_rules_from_dir(&cfg.rules)
     };
     info!("{} correlation rules loaded", corr_rules.len());
     let correlator = Arc::new(Mutex::new(
@@ -114,8 +197,8 @@ async fn main() -> Result<()> {
     info!("threat-intel: {} entries", ti.len());
     let threat_intel = Arc::new(ti);
 
-    let store = Store::open(&args.db).context("opening the database")?;
-    info!("SQLite database: {}", args.db.display());
+    let store = Store::open(&cfg.db).context("opening the database")?;
+    info!("SQLite database: {}", cfg.db.display());
     let store = Arc::new(Mutex::new(store));
 
     let ml = Arc::new(Mutex::new(detect_detector::ml::AnomalyDetector::with_default()));
@@ -130,7 +213,7 @@ async fn main() -> Result<()> {
     ));
 
     let mut sources: Vec<Box<dyn ScanSource>> = vec![
-        Box::new(ProcessSource::new(args.cpu_threshold)),
+        Box::new(ProcessSource::new(cfg.cpu_threshold)),
         Box::new(NetworkSource::new(threat_intel.clone(), Duration::from_secs(300))),
     ];
 
@@ -177,7 +260,7 @@ async fn main() -> Result<()> {
     // --- Scan loop ---
     let mut iter: u64 = 0;
     loop {
-        if args.iterations > 0 && iter >= args.iterations {
+        if cfg.iterations > 0 && iter >= cfg.iterations {
             break;
         }
         iter += 1;
@@ -191,11 +274,69 @@ async fn main() -> Result<()> {
             }
         }
 
-        if args.iterations == 0 {
-            tokio::time::sleep(Duration::from_secs(args.interval)).await;
+        if cfg.iterations == 0 {
+            tokio::time::sleep(Duration::from_secs(cfg.interval)).await;
         }
     }
 
     info!("detect-agent stopped");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(rules: Option<&str>, interval: Option<u64>) -> Args {
+        Args {
+            config: None,
+            rules: rules.map(std::path::PathBuf::from),
+            db: None,
+            interval,
+            cpu_threshold: None,
+            iterations: None,
+            web_listen: None,
+            web_backend: "http://127.0.0.1:80".into(),
+            api_listen: None,
+            api_token: None,
+            threat_intel_dir: None,
+            threat_intel_url: None,
+            correlation_rules: std::path::PathBuf::from("rules/correlation.yml"),
+        }
+    }
+
+    #[test]
+    fn config_file_values_are_parsed() {
+        let file = load_file_config_str(
+            "rules_dir = \"myrules\"\ndb_path = \"x.db\"\nscan_interval_seconds = 3\ncpu_threshold_percent = 55.5\niterations = 2\n",
+        )
+        .unwrap();
+        assert_eq!(file.rules_dir.as_deref(), Some("myrules"));
+        assert_eq!(file.db_path.as_deref(), Some("x.db"));
+        assert_eq!(file.scan_interval_seconds, Some(3));
+        assert_eq!(file.cpu_threshold_percent, Some(55.5));
+        assert_eq!(file.iterations, Some(2));
+    }
+
+    #[test]
+    fn resolution_prefers_cli_then_file_then_defaults() {
+        let file = FileConfig {
+            rules_dir: Some("filerules".into()),
+            scan_interval_seconds: Some(3),
+            ..Default::default()
+        };
+
+        // CLI wins over the file.
+        let resolved = resolve(&args(Some("clirules"), Some(9)), &file);
+        assert_eq!(resolved.rules, std::path::PathBuf::from("clirules"));
+        assert_eq!(resolved.interval, 9);
+
+        // File wins over built-in defaults for unset CLI values.
+        let resolved = resolve(&args(None, None), &file);
+        assert_eq!(resolved.rules, std::path::PathBuf::from("filerules"));
+        assert_eq!(resolved.interval, 3);
+        assert_eq!(resolved.db, std::path::PathBuf::from("detect.db"));
+        assert_eq!(resolved.cpu_threshold, 80.0);
+        assert_eq!(resolved.iterations, 0);
+    }
 }
