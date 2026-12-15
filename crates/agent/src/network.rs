@@ -64,9 +64,9 @@ impl Suppressor {
 
 const SUSPICIOUS_PORTS: &[u16] = &[4444, 1337, 31337, 8080, 9001, 1080, 4443];
 const LOCAL_PREFIXES: &[&str] = &[
-    "127.", "10.", "192.168.", "172.16.", "172.17.", "172.18.", "172.19.", "172.20.",
-    "172.21.", "172.22.", "172.23.", "172.24.", "172.25.", "172.26.", "172.27.", "172.28.",
-    "172.29.", "172.30.", "172.31.", "::1", "fe80:",
+    "127.", "10.", "192.168.", "172.16.", "172.17.", "172.18.", "172.19.", "172.20.", "172.21.",
+    "172.22.", "172.23.", "172.24.", "172.25.", "172.26.", "172.27.", "172.28.", "172.29.",
+    "172.30.", "172.31.", "::1", "fe80:",
 ];
 
 fn parse_hex_ip(s: &str) -> Option<std::net::IpAddr> {
@@ -187,7 +187,10 @@ mod tests {
     fn suppressor_dedups_within_ttl() {
         let mut s = Suppressor::new(Duration::from_secs(300));
         assert!(s.allow("1.2.3.4:4444"));
-        assert!(!s.allow("1.2.3.4:4444"), "same key is suppressed within the TTL");
+        assert!(
+            !s.allow("1.2.3.4:4444"),
+            "same key is suppressed within the TTL"
+        );
         assert!(s.allow("1.2.3.4:4445"), "different key is not suppressed");
     }
 }

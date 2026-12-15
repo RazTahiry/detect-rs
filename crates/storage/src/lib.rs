@@ -17,7 +17,8 @@ impl Store {
     }
 
     pub fn open_in_memory() -> Result<Self, DetectionError> {
-        let conn = Connection::open_in_memory().map_err(|e| DetectionError::Storage(e.to_string()))?;
+        let conn =
+            Connection::open_in_memory().map_err(|e| DetectionError::Storage(e.to_string()))?;
         let store = Self { conn };
         store.init_schema()?;
         Ok(store)
@@ -132,21 +133,43 @@ impl Store {
                 let created: String = row.get(8)?;
                 let event_ids_json: String = row.get(9)?;
                 let details_json: String = row.get(10)?;
-                Ok((id, rule_id, title, sev_str, score, src_str, summary, host, created, event_ids_json, details_json))
+                Ok((
+                    id,
+                    rule_id,
+                    title,
+                    sev_str,
+                    score,
+                    src_str,
+                    summary,
+                    host,
+                    created,
+                    event_ids_json,
+                    details_json,
+                ))
             })
             .map_err(|e| DetectionError::Storage(e.to_string()))?;
 
         let mut out = Vec::new();
         for r in rows {
-            let (id, rule_id, title, sev_str, score, src_str, summary, host, created, eids_json, details_json) =
-                r.map_err(|e| DetectionError::Storage(e.to_string()))?;
+            let (
+                id,
+                rule_id,
+                title,
+                sev_str,
+                score,
+                src_str,
+                summary,
+                host,
+                created,
+                eids_json,
+                details_json,
+            ) = r.map_err(|e| DetectionError::Storage(e.to_string()))?;
             let severity = sev_str.parse().unwrap_or_default();
             let source = src_str.parse().unwrap_or_default();
             let created_at = chrono::DateTime::parse_from_rfc3339(&created)
                 .map(|d| d.with_timezone(&chrono::Utc))
                 .unwrap_or_else(|_| chrono::Utc::now());
-            let event_ids: Vec<uuid::Uuid> =
-                serde_json::from_str(&eids_json).unwrap_or_default();
+            let event_ids: Vec<uuid::Uuid> = serde_json::from_str(&eids_json).unwrap_or_default();
             let details: std::collections::BTreeMap<String, serde_json::Value> =
                 serde_json::from_str(&details_json).unwrap_or_default();
             out.push(Alert {
@@ -219,7 +242,12 @@ mod tests {
     #[test]
     fn store_roundtrip() {
         let store = Store::open_in_memory().unwrap();
-        let ev = Event::new(Source::WebRequest, "test_kind", Severity::High, serde_json::json!({}));
+        let ev = Event::new(
+            Source::WebRequest,
+            "test_kind",
+            Severity::High,
+            serde_json::json!({}),
+        );
         store.insert_event(&ev).unwrap();
         assert_eq!(store.count_events().unwrap(), 1);
 
@@ -232,7 +260,12 @@ mod tests {
     #[test]
     fn unknown_stored_enums_fall_back_to_default() {
         let store = Store::open_in_memory().unwrap();
-        let ev = Event::new(Source::Process, "test_kind", Severity::Low, serde_json::json!({}));
+        let ev = Event::new(
+            Source::Process,
+            "test_kind",
+            Severity::Low,
+            serde_json::json!({}),
+        );
         store.insert_event(&ev).unwrap();
         // Simulate a row written by a newer/older build with different names.
         store

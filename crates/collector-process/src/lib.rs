@@ -11,17 +11,45 @@ const SUSPICIOUS_PATHS: &[&str] = &["/tmp/", "/dev/shm/", "/var/tmp/", "/run/use
 
 /// System process names whose binary should reside in /usr or /bin.
 const SYSTEM_PROCS: &[&str] = &[
-    "systemd", "sshd", "nginx", "apache", "httpd", "postgres", "redis", "dockerd",
-    "containerd", "cron", "crond", "rsyslogd", "dbus", "NetworkManager",
+    "systemd",
+    "sshd",
+    "nginx",
+    "apache",
+    "httpd",
+    "postgres",
+    "redis",
+    "dockerd",
+    "containerd",
+    "cron",
+    "crond",
+    "rsyslogd",
+    "dbus",
+    "NetworkManager",
 ];
 
 /// Typical "living off the land" / reverse shell commands.
 const LOLBIN_PATTERNS: &[&str] = &[
-    "curl | bash", "curl|bash", "wget | sh", "wget|sh",
-    "| bash", "| sh", "|bash", "|sh", "| /bin/bash", "| /bin/sh",
-    "bash -i", "/dev/tcp/",
-    "nc -e", "ncat -e", "python -c", "python3 -c", "perl -e", "ruby -e",
-    "powershell -enc", "certutil -decode", "base64 -d",
+    "curl | bash",
+    "curl|bash",
+    "wget | sh",
+    "wget|sh",
+    "| bash",
+    "| sh",
+    "|bash",
+    "|sh",
+    "| /bin/bash",
+    "| /bin/sh",
+    "bash -i",
+    "/dev/tcp/",
+    "nc -e",
+    "ncat -e",
+    "python -c",
+    "python3 -c",
+    "perl -e",
+    "ruby -e",
+    "powershell -enc",
+    "certutil -decode",
+    "base64 -d",
 ];
 
 pub struct ProcessCollector {
@@ -109,7 +137,10 @@ impl ProcessCollector {
                 let lower = info.name.to_lowercase();
                 if SYSTEM_PROCS.iter().any(|s| lower == *s) {
                     if let Some(exe) = &info.exe {
-                        if !exe.starts_with("/usr") && !exe.starts_with("/bin") && !exe.starts_with("/sbin") {
+                        if !exe.starts_with("/usr")
+                            && !exe.starts_with("/bin")
+                            && !exe.starts_with("/sbin")
+                        {
                             events.push(Event::new(
                                 Source::Process,
                                 "process_masquerading",
@@ -195,13 +226,21 @@ impl ProcessCollector {
         events.retain(|ev| self.is_new_event(ev));
 
         self.seen_pids = current_pids;
-        info!("analyzed {} processes, {} events", infos.len(), events.len());
+        info!(
+            "analyzed {} processes, {} events",
+            infos.len(),
+            events.len()
+        );
         Ok(events)
     }
 
     /// Records the event's (pid, kind) and returns whether it is new.
     fn is_new_event(&mut self, event: &Event) -> bool {
-        let pid = event.payload.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let pid = event
+            .payload
+            .get("pid")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
         self.emitted.insert((pid, event.kind.clone()))
     }
 }
@@ -224,7 +263,9 @@ mod tests {
             user: None,
         }];
         let ev = c.analyze(&infos).unwrap();
-        assert!(ev.iter().any(|e| e.kind == "process_exec_from_suspicious_path"));
+        assert!(ev
+            .iter()
+            .any(|e| e.kind == "process_exec_from_suspicious_path"));
     }
 
     #[test]
@@ -258,14 +299,21 @@ mod tests {
             user: None,
         }];
         let first = c.analyze(&infos).unwrap();
-        assert!(first.iter().any(|e| e.kind == "process_exec_from_suspicious_path"));
+        assert!(first
+            .iter()
+            .any(|e| e.kind == "process_exec_from_suspicious_path"));
 
         let second = c.analyze(&infos).unwrap();
-        assert!(second.is_empty(), "same process/kind must not be emitted twice");
+        assert!(
+            second.is_empty(),
+            "same process/kind must not be emitted twice"
+        );
 
         // Once the process is gone its state is pruned, so a future PID can alert again.
         assert!(c.analyze(&[]).unwrap().is_empty());
         let third = c.analyze(&infos).unwrap();
-        assert!(third.iter().any(|e| e.kind == "process_exec_from_suspicious_path"));
+        assert!(third
+            .iter()
+            .any(|e| e.kind == "process_exec_from_suspicious_path"));
     }
 }

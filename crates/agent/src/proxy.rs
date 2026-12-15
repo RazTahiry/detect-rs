@@ -19,7 +19,11 @@ pub(crate) struct ProxyState {
 
 impl ProxyState {
     pub(crate) fn new(pipeline: Arc<Pipeline>, backend: String, client: reqwest::Client) -> Self {
-        Self { pipeline, backend, client }
+        Self {
+            pipeline,
+            backend,
+            client,
+        }
     }
 }
 
@@ -93,11 +97,7 @@ pub(crate) async fn proxy_handler(State(state): State<ProxyState>, req: Request<
     state.pipeline.ingest(std::slice::from_ref(&ev)).await;
 
     // Forward
-    let url = format!(
-        "{}{}",
-        state.backend.trim_end_matches('/'),
-        path_and_query
-    );
+    let url = format!("{}{}", state.backend.trim_end_matches('/'), path_and_query);
     let mut rb = state.client.request(method.clone(), &url);
     let req_connection = connection_tokens(&headers);
     for (k, v) in headers.iter() {

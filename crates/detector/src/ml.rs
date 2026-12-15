@@ -135,7 +135,10 @@ impl AnomalyDetector {
                 Severity::Medium
             },
             event.source,
-            format!("Anomaly score {:.2} (threshold {:.1}σ)", score, self.config.z_threshold),
+            format!(
+                "Anomaly score {:.2} (threshold {:.1}σ)",
+                score, self.config.z_threshold
+            ),
         );
         alert.score = score as f32;
         alert.event_ids.push(event.id);
@@ -143,7 +146,9 @@ impl AnomalyDetector {
             "event".into(),
             serde_json::to_value(event).unwrap_or_default(),
         );
-        alert.details.insert("anomaly_score".into(), serde_json::json!(score));
+        alert
+            .details
+            .insert("anomaly_score".into(), serde_json::json!(score));
         Some(alert)
     }
 

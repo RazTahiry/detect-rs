@@ -196,7 +196,10 @@ mod tests {
         assert!(!origin_allowed(&headers), "foreign origin must be rejected");
 
         headers.remove(header::ORIGIN);
-        assert!(origin_allowed(&headers), "non-browser clients send no Origin");
+        assert!(
+            origin_allowed(&headers),
+            "non-browser clients send no Origin"
+        );
     }
 
     #[test]
@@ -221,7 +224,10 @@ mod tests {
             .unwrap();
         assert!(!request_token(&wrong).is_some_and(|t| constant_time_eq(&t, token)));
 
-        let missing = Request::builder().uri("/alerts").body(Body::empty()).unwrap();
+        let missing = Request::builder()
+            .uri("/alerts")
+            .body(Body::empty())
+            .unwrap();
         assert_eq!(request_token(&missing), None);
     }
 }

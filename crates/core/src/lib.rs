@@ -19,9 +19,7 @@ impl fmt::Display for ParseEnumError {
 
 impl std::error::Error for ParseEnumError {}
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Info,
@@ -127,7 +125,12 @@ pub struct Event {
 }
 
 impl Event {
-    pub fn new(source: Source, kind: impl Into<String>, severity: Severity, payload: serde_json::Value) -> Self {
+    pub fn new(
+        source: Source,
+        kind: impl Into<String>,
+        severity: Severity,
+        payload: serde_json::Value,
+    ) -> Self {
         Self {
             id: Uuid::new_v4(),
             timestamp: Utc::now(),
@@ -177,7 +180,13 @@ impl Alert {
     /// Maximum serialized size of `details` kept on an alert.
     pub const MAX_DETAILS_BYTES: usize = 32 * 1024;
 
-    pub fn new(rule_id: impl Into<String>, title: impl Into<String>, severity: Severity, source: Source, summary: impl Into<String>) -> Self {
+    pub fn new(
+        rule_id: impl Into<String>,
+        title: impl Into<String>,
+        severity: Severity,
+        source: Source,
+        summary: impl Into<String>,
+    ) -> Self {
         Self {
             id: Uuid::new_v4(),
             rule_id: rule_id.into(),
@@ -244,7 +253,11 @@ mod tests {
         ] {
             assert_eq!(severity.to_string().parse::<Severity>().unwrap(), severity);
             assert_eq!(
-                severity.to_string().to_lowercase().parse::<Severity>().unwrap(),
+                severity
+                    .to_string()
+                    .to_lowercase()
+                    .parse::<Severity>()
+                    .unwrap(),
                 severity,
                 "parsing is case-insensitive"
             );
@@ -283,13 +296,21 @@ mod tests {
             "big".into(),
             serde_json::json!("x".repeat(Alert::MAX_DETAILS_BYTES + 100)),
         );
-        alert.details.insert("small".into(), serde_json::json!({"a": 1}));
+        alert
+            .details
+            .insert("small".into(), serde_json::json!({"a": 1}));
 
         alert.cap_details();
 
         let size = serde_json::to_string(&alert.details).unwrap().len();
-        assert!(size <= Alert::MAX_DETAILS_BYTES + 64, "details must stay bounded");
-        assert_eq!(alert.details.get("truncated"), Some(&serde_json::Value::Bool(true)));
+        assert!(
+            size <= Alert::MAX_DETAILS_BYTES + 64,
+            "details must stay bounded"
+        );
+        assert_eq!(
+            alert.details.get("truncated"),
+            Some(&serde_json::Value::Bool(true))
+        );
         assert!(alert.details.contains_key("small"));
         assert!(!alert.details.contains_key("big"));
     }

@@ -48,14 +48,16 @@ impl Rule {
     }
 
     pub fn source(&self) -> Option<Source> {
-        self.source.as_ref().and_then(|s| match s.to_lowercase().as_str() {
-            "process" => Some(Source::Process),
-            "network" => Some(Source::Network),
-            "web_request" | "web" => Some(Source::WebRequest),
-            "file" => Some(Source::File),
-            "auth" => Some(Source::Auth),
-            _ => None,
-        })
+        self.source
+            .as_ref()
+            .and_then(|s| match s.to_lowercase().as_str() {
+                "process" => Some(Source::Process),
+                "network" => Some(Source::Network),
+                "web_request" | "web" => Some(Source::WebRequest),
+                "file" => Some(Source::File),
+                "auth" => Some(Source::Auth),
+                _ => None,
+            })
     }
 
     /// Parses selectors and precompiles regexes once, at load time.
@@ -272,8 +274,8 @@ fn yaml_to_string(v: &serde_yaml::Value) -> String {
 /// Loads rules from a YAML file (list of rules).
 pub fn load_rules_from_file(path: &Path) -> Result<Vec<Rule>, DetectionError> {
     let content = std::fs::read_to_string(path)?;
-    let rules: Vec<Rule> = serde_yaml::from_str(&content)
-        .map_err(|e| DetectionError::Rule(e.to_string()))?;
+    let rules: Vec<Rule> =
+        serde_yaml::from_str(&content).map_err(|e| DetectionError::Rule(e.to_string()))?;
     Ok(rules)
 }
 
@@ -386,9 +388,17 @@ mod tests {
 "#;
         let rules: Vec<Rule> = serde_yaml::from_str(yaml).unwrap();
         let compiled = compile_rules(&rules);
-        assert_eq!(compiled[0].matchers[0].regexes.len(), 1, "regex must be compiled once");
         assert_eq!(
-            evaluate(&compiled, &event("x", serde_json::json!({"exe": "/tmp/evil"}))).len(),
+            compiled[0].matchers[0].regexes.len(),
+            1,
+            "regex must be compiled once"
+        );
+        assert_eq!(
+            evaluate(
+                &compiled,
+                &event("x", serde_json::json!({"exe": "/tmp/evil"}))
+            )
+            .len(),
             1
         );
     }
@@ -406,7 +416,11 @@ mod tests {
         let rules: Vec<Rule> = serde_yaml::from_str(yaml).unwrap();
         let compiled = compile_rules(&rules);
         assert!(compiled[0].matchers[0].regexes.is_empty());
-        assert!(evaluate(&compiled, &event("x", serde_json::json!({"exe": "/tmp/evil"}))).is_empty());
+        assert!(evaluate(
+            &compiled,
+            &event("x", serde_json::json!({"exe": "/tmp/evil"}))
+        )
+        .is_empty());
     }
 
     #[test]

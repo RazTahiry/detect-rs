@@ -91,7 +91,8 @@ impl Correlator {
         let now = chrono::Utc::now();
         self.buffer.push(event.clone());
         // Prune events outside the window
-        let cutoff = now - chrono::Duration::from_std(self.window).unwrap_or(chrono::Duration::seconds(300));
+        let cutoff =
+            now - chrono::Duration::from_std(self.window).unwrap_or(chrono::Duration::seconds(300));
         self.buffer.retain(|e| e.timestamp >= cutoff);
         self.emitted.retain(|_, at| *at >= cutoff);
 
@@ -113,12 +114,7 @@ impl Correlator {
             let mut ok = true;
             for kind in &rule.all_of {
                 // takes the most recent event of this kind
-                let found = self
-                    .buffer
-                    .iter()
-                    .rev()
-                    .find(|e| e.kind == *kind)
-                    .cloned();
+                let found = self.buffer.iter().rev().find(|e| e.kind == *kind).cloned();
                 match found {
                     Some(e) => matched.push(e),
                     None => {
@@ -144,11 +140,7 @@ impl Correlator {
                 rule.title.clone(),
                 rule.severity(),
                 Source::Process, // generic
-                format!(
-                    "Correlation '{}': {} linked events",
-                    rule.id,
-                    matched.len()
-                ),
+                format!("Correlation '{}': {} linked events", rule.id, matched.len()),
             );
             alert.score = (rule.severity().score() * 1.2).min(1.0);
             alert.event_ids = matched.iter().map(|e| e.id).collect();
@@ -233,6 +225,9 @@ mod tests {
             Severity::Low,
             serde_json::json!({}),
         ));
-        assert!(corr.emitted.is_empty(), "stale dedup entries must be pruned");
+        assert!(
+            corr.emitted.is_empty(),
+            "stale dedup entries must be pruned"
+        );
     }
 }

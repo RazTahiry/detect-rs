@@ -23,7 +23,11 @@ use sources::{ProcessSource, ScanSource};
 use threat_intel::ThreatIntel;
 
 #[derive(Parser, Debug)]
-#[command(name = "detect-agent", version, about = "Lightweight process/network/web detector")]
+#[command(
+    name = "detect-agent",
+    version,
+    about = "Lightweight process/network/web detector"
+)]
 struct Args {
     /// Config file (TOML). Defaults to `config/default.toml` when it exists.
     #[arg(long)]
@@ -175,9 +179,10 @@ async fn main() -> Result<()> {
         detect_detector::correlation::Correlator::load_rules_from_dir(&cfg.rules)
     };
     info!("{} correlation rules loaded", corr_rules.len());
-    let correlator = Arc::new(Mutex::new(
-        detect_detector::correlation::Correlator::new(corr_rules, Duration::from_secs(300)),
-    ));
+    let correlator = Arc::new(Mutex::new(detect_detector::correlation::Correlator::new(
+        corr_rules,
+        Duration::from_secs(300),
+    )));
 
     // Threat intel
     let mut ti = ThreatIntel::new();
@@ -201,7 +206,9 @@ async fn main() -> Result<()> {
     info!("SQLite database: {}", cfg.db.display());
     let store = Arc::new(Mutex::new(store));
 
-    let ml = Arc::new(Mutex::new(detect_detector::ml::AnomalyDetector::with_default()));
+    let ml = Arc::new(Mutex::new(
+        detect_detector::ml::AnomalyDetector::with_default(),
+    ));
     let (broadcast_tx, _) = broadcast::channel::<String>(1024);
 
     let pipeline = Arc::new(Pipeline::new(
@@ -214,7 +221,10 @@ async fn main() -> Result<()> {
 
     let mut sources: Vec<Box<dyn ScanSource>> = vec![
         Box::new(ProcessSource::new(cfg.cpu_threshold)),
-        Box::new(NetworkSource::new(threat_intel.clone(), Duration::from_secs(300))),
+        Box::new(NetworkSource::new(
+            threat_intel.clone(),
+            Duration::from_secs(300),
+        )),
     ];
 
     // --- Web proxy task ---
