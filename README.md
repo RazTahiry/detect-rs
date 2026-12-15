@@ -50,6 +50,10 @@ cargo test --workspace
   --threat-intel-dir ./threat-intel
 ```
 
+Settings can also come from a TOML config file (`--config <path>`, defaulting
+to `config/default.toml` when present). Precedence: CLI flags > config file >
+built-in defaults.
+
 ## Roadmap
 
 - [x] Step 1: process + network collector, rule engine, SQLite storage, console alerts

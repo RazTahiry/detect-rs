@@ -58,60 +58,205 @@ impl Rule {
         })
     }
 
-    /// Evaluates whether the event matches the rule.
+    /// Parses selectors and precompiles regexes once, at load time.
+    pub fn compile(&self) -> CompiledRule {
+        let supported = self.detection.condition == "selection";
+        if !supported {
+            warn!(
+                "rule '{}': unsupported condition '{}' (only 'selection' is implemented)",
+                self.id, self.detection.condition
+            );
+        }
+        let matchers = self
+            .detection
+            .selection
+            .iter()
+            .filter_map(|(key, value)| FieldMatcher::compile(key, value))
+            .collect();
+        CompiledRule {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            severity: self.severity(),
+            source: self.source(),
+            supported,
+            matchers,
+        }
+    }
+}
+
+/// Compiles a list of parsed rules for evaluation.
+pub fn compile_rules(rules: &[Rule]) -> Vec<CompiledRule> {
+    rules.iter().map(Rule::compile).collect()
+}
+
+/// A rule whose selectors are parsed and whose regexes are precompiled.
+#[derive(Debug, Clone)]
+pub struct CompiledRule {
+    pub id: String,
+    pub title: String,
+    severity: Severity,
+    source: Option<Source>,
+    /// False when the rule uses an unsupported condition and can never match.
+    supported: bool,
+    matchers: Vec<FieldMatcher>,
+}
+
+impl CompiledRule {
+    pub fn severity(&self) -> Severity {
+        self.severity
+    }
+
+    /// Evaluates whether the event matches the compiled rule.
     pub fn matches(&self, event: &Event) -> bool {
-        // Filter by source if specified
-        if let Some(src) = self.source() {
+        if !self.supported {
+            return false;
+        }
+        if let Some(src) = self.source {
             if src != event.source {
                 return false;
             }
         }
-        if self.detection.condition != "selection" {
-            // Compound conditions not supported in this MVP
-            warn!("unsupported condition: {}", self.detection.condition);
-            return false;
-        }
-        self.detection
-            .selection
-            .iter()
-            .all(|(key, val)| field_matches(event, key, val))
+        self.matchers.iter().all(|m| m.matches(event))
     }
 }
 
-fn field_matches(event: &Event, key: &str, val: &serde_yaml::Value) -> bool {
-    // Splits the key and the modifier (e.g. "payload.exe|contains")
-    let (field, modifier) = match key.split_once('|') {
-        Some((f, m)) => (f, m),
-        None => (key, "equals"),
-    };
+#[derive(Debug, Clone)]
+struct FieldMatcher {
+    field: Field,
+    modifier: Modifier,
+    /// Candidates; lowercased for case-insensitive modifiers.
+    values: Vec<String>,
+    /// Precompiled patterns for the `regex` modifier.
+    regexes: Vec<Regex>,
+}
 
-    let actual = resolve_field(event, field);
-    let actual_str = match actual {
-        Some(v) => v,
-        None => return false,
-    };
+#[derive(Debug, Clone)]
+enum Field {
+    Kind,
+    Source,
+    Severity,
+    Host,
+    Payload(Vec<String>),
+    /// Unknown field name: this matcher can never match.
+    Unknown,
+}
 
-    // val can be a string or a list (OR)
-    let candidates: Vec<String> = match val {
-        serde_yaml::Value::Sequence(seq) => seq.iter().map(yaml_to_string).collect(),
-        other => vec![yaml_to_string(other)],
-    };
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Modifier {
+    Equals,
+    Contains,
+    StartsWith,
+    EndsWith,
+    Regex,
+}
 
-    match modifier {
-        "equals" => candidates.iter().any(|c| c == &actual_str),
-        "contains" => candidates
-            .iter()
-            .any(|c| actual_str.to_lowercase().contains(&c.to_lowercase())),
-        "startswith" => candidates
-            .iter()
-            .any(|c| actual_str.to_lowercase().starts_with(&c.to_lowercase())),
-        "endswith" => candidates
-            .iter()
-            .any(|c| actual_str.to_lowercase().ends_with(&c.to_lowercase())),
-        "regex" => candidates.iter().any(|c| {
-            Regex::new(c).map(|r| r.is_match(&actual_str)).unwrap_or(false)
-        }),
-        _ => candidates.iter().any(|c| c == &actual_str),
+impl FieldMatcher {
+    fn compile(key: &str, value: &serde_yaml::Value) -> Option<Self> {
+        // Splits the key and the modifier (e.g. "payload.exe|contains").
+        let (field, modifier) = match key.split_once('|') {
+            Some((field, modifier)) => (field, Modifier::parse(modifier)),
+            None => (key, Modifier::Equals),
+        };
+
+        // val can be a string or a list (OR).
+        let values: Vec<String> = match value {
+            serde_yaml::Value::Sequence(seq) => seq.iter().map(yaml_to_string).collect(),
+            other => vec![yaml_to_string(other)],
+        };
+        let values: Vec<String> = if modifier.is_case_insensitive() {
+            values.iter().map(|v| v.to_lowercase()).collect()
+        } else {
+            values
+        };
+        let regexes = if modifier == Modifier::Regex {
+            // An invalid regex never matches, as before.
+            values.iter().filter_map(|v| Regex::new(v).ok()).collect()
+        } else {
+            Vec::new()
+        };
+
+        Some(Self {
+            field: Field::parse(field),
+            modifier,
+            values,
+            regexes,
+        })
+    }
+
+    fn matches(&self, event: &Event) -> bool {
+        let Some(actual) = self.field.resolve(event) else {
+            return false;
+        };
+        match self.modifier {
+            Modifier::Equals => self.values.iter().any(|v| v == &actual),
+            Modifier::Contains => {
+                let actual = actual.to_lowercase();
+                self.values.iter().any(|v| actual.contains(v))
+            }
+            Modifier::StartsWith => {
+                let actual = actual.to_lowercase();
+                self.values.iter().any(|v| actual.starts_with(v))
+            }
+            Modifier::EndsWith => {
+                let actual = actual.to_lowercase();
+                self.values.iter().any(|v| actual.ends_with(v))
+            }
+            Modifier::Regex => self.regexes.iter().any(|r| r.is_match(&actual)),
+        }
+    }
+}
+
+impl Modifier {
+    fn parse(value: &str) -> Self {
+        match value {
+            "contains" => Self::Contains,
+            "startswith" => Self::StartsWith,
+            "endswith" => Self::EndsWith,
+            "regex" => Self::Regex,
+            // "equals" and unknown modifiers keep the equals fallback.
+            _ => Self::Equals,
+        }
+    }
+
+    fn is_case_insensitive(&self) -> bool {
+        matches!(self, Self::Contains | Self::StartsWith | Self::EndsWith)
+    }
+}
+
+impl Field {
+    fn parse(field: &str) -> Self {
+        match field {
+            "kind" => Self::Kind,
+            "source" => Self::Source,
+            "severity" => Self::Severity,
+            "host" => Self::Host,
+            _ => match field.strip_prefix("payload.") {
+                Some(rest) => Self::Payload(rest.split('.').map(str::to_string).collect()),
+                None => Self::Unknown,
+            },
+        }
+    }
+
+    fn resolve(&self, event: &Event) -> Option<String> {
+        match self {
+            Self::Kind => Some(event.kind.clone()),
+            Self::Source => Some(event.source.to_string().to_lowercase()),
+            Self::Severity => Some(event.severity.to_string().to_lowercase()),
+            Self::Host => Some(event.host.clone()),
+            Self::Payload(parts) => {
+                let mut current = &event.payload;
+                for part in parts {
+                    current = current.get(part)?;
+                }
+                Some(match current {
+                    serde_json::Value::String(s) => s.clone(),
+                    serde_json::Value::Number(n) => n.to_string(),
+                    serde_json::Value::Bool(b) => b.to_string(),
+                    other => other.to_string(),
+                })
+            }
+            Self::Unknown => None,
+        }
     }
 }
 
@@ -121,32 +266,6 @@ fn yaml_to_string(v: &serde_yaml::Value) -> String {
         serde_yaml::Value::Number(n) => n.to_string(),
         serde_yaml::Value::Bool(b) => b.to_string(),
         _ => format!("{:?}", v),
-    }
-}
-
-fn resolve_field(event: &Event, field: &str) -> Option<String> {
-    match field {
-        "kind" => Some(event.kind.clone()),
-        "source" => Some(format!("{:?}", event.source).to_lowercase()),
-        "severity" => Some(format!("{:?}", event.severity).to_lowercase()),
-        "host" => Some(event.host.clone()),
-        _ => {
-            // payload.x.y
-            if let Some(rest) = field.strip_prefix("payload.") {
-                let mut cur = &event.payload;
-                for part in rest.split('.') {
-                    cur = cur.get(part)?;
-                }
-                match cur {
-                    serde_json::Value::String(s) => Some(s.clone()),
-                    serde_json::Value::Number(n) => Some(n.to_string()),
-                    serde_json::Value::Bool(b) => Some(b.to_string()),
-                    other => Some(other.to_string()),
-                }
-            } else {
-                None
-            }
-        }
     }
 }
 
@@ -183,8 +302,8 @@ pub fn load_rules_from_dir(dir: &Path) -> Result<Vec<Rule>, DetectionError> {
     Ok(all)
 }
 
-/// Evaluates an event against all rules and produces alerts.
-pub fn evaluate(rules: &[Rule], event: &Event) -> Vec<Alert> {
+/// Evaluates an event against all compiled rules and produces alerts.
+pub fn evaluate(rules: &[CompiledRule], event: &Event) -> Vec<Alert> {
     let mut alerts = Vec::new();
     for rule in rules {
         if rule.matches(event) {
@@ -209,7 +328,11 @@ pub fn evaluate(rules: &[Rule], event: &Event) -> Vec<Alert> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use detect_core::Event;
+    use detect_core::{Event, Severity, Source};
+
+    fn event(kind: &str, payload: serde_json::Value) -> Event {
+        Event::new(Source::Process, kind, Severity::High, payload)
+    }
 
     #[test]
     fn matches_kind() {
@@ -223,13 +346,11 @@ mod tests {
       kind: process_exec_from_suspicious_path
 "#;
         let rules: Vec<Rule> = serde_yaml::from_str(yaml).unwrap();
-        let ev = Event::new(
-            detect_core::Source::Process,
+        let ev = event(
             "process_exec_from_suspicious_path",
-            detect_core::Severity::High,
             serde_json::json!({"exe": "/tmp/x"}),
         );
-        let alerts = evaluate(&rules, &ev);
+        let alerts = evaluate(&compile_rules(&rules), &ev);
         assert_eq!(alerts.len(), 1);
     }
 
@@ -246,13 +367,62 @@ mod tests {
       payload.exe|contains: "/tmp"
 "#;
         let rules: Vec<Rule> = serde_yaml::from_str(yaml).unwrap();
-        let ev = Event::new(
-            detect_core::Source::Process,
+        let ev = event(
             "process_exec_from_suspicious_path",
-            detect_core::Severity::High,
-            serde_json::json!({"exe": "/tmp/evil"}),
+            serde_json::json!({"exe": "/TMP/evil"}),
         );
-        assert_eq!(evaluate(&rules, &ev).len(), 1);
+        assert_eq!(evaluate(&compile_rules(&rules), &ev).len(), 1);
+    }
+
+    #[test]
+    fn regex_is_precompiled_and_matches() {
+        let yaml = r#"
+- id: t3
+  title: regex
+  level: low
+  detection:
+    selection:
+      payload.exe|regex: "^/tmp/.*"
+"#;
+        let rules: Vec<Rule> = serde_yaml::from_str(yaml).unwrap();
+        let compiled = compile_rules(&rules);
+        assert_eq!(compiled[0].matchers[0].regexes.len(), 1, "regex must be compiled once");
+        assert_eq!(
+            evaluate(&compiled, &event("x", serde_json::json!({"exe": "/tmp/evil"}))).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn invalid_regex_never_matches() {
+        let yaml = r#"
+- id: t4
+  title: bad regex
+  level: low
+  detection:
+    selection:
+      payload.exe|regex: "["
+"#;
+        let rules: Vec<Rule> = serde_yaml::from_str(yaml).unwrap();
+        let compiled = compile_rules(&rules);
+        assert!(compiled[0].matchers[0].regexes.is_empty());
+        assert!(evaluate(&compiled, &event("x", serde_json::json!({"exe": "/tmp/evil"}))).is_empty());
+    }
+
+    #[test]
+    fn unsupported_condition_never_matches() {
+        let yaml = r#"
+- id: t5
+  title: compound
+  level: low
+  detection:
+    condition: selection and not filter
+    selection:
+      kind: x
+"#;
+        let rules: Vec<Rule> = serde_yaml::from_str(yaml).unwrap();
+        let compiled = compile_rules(&rules);
+        assert!(!compiled[0].matches(&event("x", serde_json::json!({}))));
     }
 }
 pub mod correlation;
